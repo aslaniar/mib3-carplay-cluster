@@ -13,7 +13,8 @@ __pycache__/
 
 # the unit's firmware rootfs. Optional: the build generates link stubs into
 # tests/build/linkstubs instead, so only a maintainer working from the real libs
-# needs this beside the repo.
-R8830L_ROOTFS/
+# needs this beside the repo. No trailing slash on purpose -- this is normally a
+# symlink to ../R8830L_ROOTFS, and a "dir/" pattern does not match a symlink.
+R8830L_ROOTFS
 
 # bin/ is committed on purpose: those are the pinned builds that ran on the car.
