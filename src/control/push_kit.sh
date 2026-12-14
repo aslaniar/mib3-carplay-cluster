@@ -38,12 +38,13 @@ cd "$ROOT" || exit 1
 md5of() { if command -v md5sum >/dev/null 2>&1; then md5sum "$1" | awk '{print $1}'; else md5 -q "$1"; fi; }
 
 # Pins.  A pin is a binary that has run on the car and passed the bench, and the
-# kit refuses to stage anything else.  The shim pin is the 2026-11-12 build: the
-# proven Path B chain plus the cluster nav-text gate, field-verified 2026-11-15
-# (the two bands did not appear on guidance start; 8 records dropped, none
-# leaked, no frames lost).  The pre-gate build dc723befb0cd4c636ca2aa2a8f2c3743
-# is the fallback.
-SHIM_WANT=c789666fa9fccfcad45a5607e5785482
+# kit refuses to stage anything else.  The shim pin is the nav-gate build plus
+# the PPID profile patch (mib3ppid.c, the Maps cluster canvas at a sustained
+# 30); the nav-gate half is field-verified 2026-11-15 (the two bands did not
+# appear on guidance start; 8 records dropped, none leaked, no frames lost),
+# the PPID half is desk-proven (tests/run_ppid.sh) and awaits its first car
+# run.  The pre-gate build dc723befb0cd4c636ca2aa2a8f2c3743 is the fallback.
+SHIM_WANT=c9355f5436d18d189e25013bdffc2ca2
 SENDER_WANT=a9ab16d0bb8f29ed0ceda3f3ad69472d
 WHEEL_WANT=e689515fc20a701f0e84d62d9dcd6251
 

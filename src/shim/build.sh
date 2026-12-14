@@ -30,7 +30,7 @@ echo "linking against: $LIBC  $LIBDL"
 
 $CC --target=aarch64-linux-gnu -O2 -fPIC -fvisibility=default -nostdlib \
     -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-unused-but-set-variable \
-    --ld-path="$LLD" -shared -o "$BIN/mib3shim.so" instrument_cluster_shim.c mib3navtext.c "$LIBC" "$LIBDL"
+    --ld-path="$LLD" -shared -o "$BIN/mib3shim.so" mib3shim.c mib3navtext.c mib3ppid.c "$LIBC" "$LIBDL"
 echo "built $BIN/mib3shim.so ($(wc -c < "$BIN/mib3shim.so") bytes)"
 
 ABI_REPO="$REPO"; . "$REPO/tools/abi_check.sh"
@@ -58,6 +58,15 @@ for _s in connect send close; do
   fi
 done
 echo "no bare libc exports: ok"
+
+# The PPID patch flushes the instruction cache with __builtin___clear_cache,
+# which on aarch64 must lower to inline cache instructions.  If a toolchain
+# ever lowers it to a libcall, an undefined __clear_cache would appear here
+# and the -nostdlib shim would fail to load on the unit.
+if $READELF --dyn-syms "$BIN/mib3shim.so" | grep -q "__clear_cache"; then
+  echo "REFUSING: __builtin___clear_cache emitted a libcall (__clear_cache)"; exit 1
+fi
+echo "icache flush is inline: ok"
 
 _g=$(MD5SUM "$BIN/mib3shim.so"); _p="$(sed -n 's/^SHIM_PIN=//p' "$REPO/up.sh" | head -n1)"
 if [ "$_g" = "$_p" ]; then echo "pin: $_g  matches up.sh"; else echo "pin: $_g  up.sh pins $_p"; fi

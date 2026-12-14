@@ -21,12 +21,15 @@ STICK="$(cd "$(dirname "$0")" && pwd)"
 # The shim that must be staged: the field-proven Path B chain plus the cluster
 # nav-text gate, which drops carplay's guidance records to simplenav on
 # /tmp/Simple_Socket so that the cluster ECU stops printing its own address
-# line and its distance/arrival-time line around our map.  It reproduces
-# byte-identical from mib3shim.c + mib3navtext.c with `sh src/shim/build.sh`,
-# and `bash tests/run_navtext.sh` must pass with 0 failures.
+# line and its distance/arrival-time line around our map, plus the PPID profile
+# patch (mib3ppid.c), which overwrites the baked Apple Product Plan ID so the
+# phone selects the vehicle profile that runs the Maps cluster canvas at a
+# sustained 30.  It reproduces byte-identical from mib3shim.c + mib3navtext.c +
+# mib3ppid.c with `sh src/shim/build.sh`, and `bash tests/run_navtext.sh` +
+# `bash tests/run_ppid.sh` must pass with 0 failures.
 # The fence exists because a stale shim on this unit looks healthy from every
 # counter, so an md5 mismatch aborts before anything is persisted.
-WANT_MD5=c789666fa9fccfcad45a5607e5785482
+WANT_MD5=c9355f5436d18d189e25013bdffc2ca2
 # DELIBERATE VALIDATION ESCAPE: set MIB3_SHIP_NEW_MD5=<md5> to inject a build
 # that has not run on the car yet.  It must be stated, never implied.
 if [ -n "${MIB3_SHIP_NEW_MD5:-}" ]; then
@@ -106,8 +109,15 @@ echo "      /usr/bin/python $STICK/target_env.py $CP MIB3_SHIM_GATE=1"
 echo "      /usr/bin/python $STICK/target_env.py $CP MIB3_SHIM_NAVTEXT=capture   # probe: log the nav records, drop nothing"
 echo "      /usr/bin/python $STICK/target_env.py $CP MIB3_SHIM_NAVTEXT=filter    # drop them (the kit's default)"
 echo "      /usr/bin/python $STICK/target_env.py $CP MIB3_SHIM_NAVTEXT=off       # REVERT: the bands come back"
+echo "      /usr/bin/python $STICK/target_env.py $CP MIB3_SHIM_PPID=off          # REVERT: the stock PPID comes back on the next plug"
+echo "    or live, with no replug, over the control inbox (/dev/shm/mib3zoom.sock):"
+echo "      printf 'ppid\\n'          | nc -U /dev/shm/mib3zoom.sock   # the state line"
+echo "      printf 'ppid off\\n'      | nc -U /dev/shm/mib3zoom.sock   # restore the original bytes"
+echo "      printf 'ppid on\\n'       | nc -U /dev/shm/mib3zoom.sock   # re-apply the default target"
 echo "    The gate proves itself in the log with:  'cluster/navtext: armed fd=<n>'"
 echo "    and then one 'cluster/navtext: DROP evt=1NN' per record it dropped."
+echo "    The PPID patch proves itself with:  '[mib3shim] ppid: patched site1 ...'"
+echo "    and the one-line state:  '[mib3shim] ppid: state: knob=... applied=...'."
 echo
 echo "[*] NEXT: plug in the iPhone, then watch:  tail -f /tmp/mib3shim.log"
 echo "    want: 'init: resolved' -> 'AddScreenDisplay: ADDING cluster display'"

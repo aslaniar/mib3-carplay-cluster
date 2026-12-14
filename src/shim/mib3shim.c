@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
- * instrument_cluster_shim.c
+ * mib3shim.c
  *
  * Purpose: make the head unit tell the iPhone that a SECOND display exists,
  * receive the compressed video the phone sends for it, and hand those frames
@@ -18,7 +18,7 @@
  * ==========================================================================*/
 
 #include "../mib3_shared.h"
-#include "instrument_cluster_shim.h"
+#include "mib3shim.h"
 
 /* ---------------------------------------------------------------------------
  * SECTION 1 - THE THREE ENTRY POINTS
@@ -30,7 +30,16 @@
  *   AirPlayInfoArrayAddScreenDisplay  - add a display to the list
  *   AirPlayCopyServerInfo             - build the /info dictionary
  *   AirPlayReceiverSessionSetup       - handle a stream request
+ *
+ * Section 21 (the PPID profile patch) lives at the foot of the file, beside the
+ * navigation-text gate it resembles: it owns its own memory writes and needs
+ * nothing from the sections in between. The seams arm it right after symbol
+ * resolution and the control inbox dispatches its commands, so its two entry
+ * points are declared here.
  * ------------------------------------------------------------------------- */
+
+static void ensure_ppid_state(void);
+static void handle_ppid_command(const char *text, int length);
 
 
 /* ---------------------------------------------------------------------------
@@ -102,6 +111,7 @@ static void resolve_all_symbols(void)
     aes_counters_initialise  = (aesInitialiseFunction)lookup_symbol("AES_CTR_Init");
     aes_counters_advance     = (aesUpdateFunction)lookup_symbol("AES_CTR_Update");
     send_command_to_phone    = (sendCommandFunction)lookup_symbol("AirPlayReceiverSessionSendCommand");
+    mprotect_memory          = (mprotectFunction)lookup_symbol("mprotect");
 
     the_real_add_screen_display = lookup_symbol("AirPlayInfoArrayAddScreenDisplay");
     the_real_session_setup      = lookup_symbol("AirPlayReceiverSessionSetup");
@@ -976,6 +986,7 @@ int AirPlayInfoArrayAddScreenDisplay(void *displayList,
 
     log_message("advertisement", "entered");
     resolve_all_symbols();
+    ensure_ppid_state();
 
     if (!the_real_add_screen_display) {
         log_message("advertisement", "the real function was not found");
@@ -1328,6 +1339,7 @@ void *AirPlayCopyServerInfo(void *server, void *unusedSecondArgument, void *erro
 
     resolve_all_symbols();
     log_message("info", "entered");
+    ensure_ppid_state();
 
     if (the_real_copy_server_info)
         infoDictionary = ((void *(*)(void *, void *, void *))the_real_copy_server_info)(
@@ -1641,7 +1653,8 @@ static int queue_pop(workQueue *queue, int *valueOut)
 
 
 /* one line grammar: "+1" / "-1" zoom, "v2" / "next" / "prev" view area,
- * "a map 1 0" appearance. Anything unrecognised is logged and ignored. */
+ * "a map 1 0" appearance, "ppid off" / "ppid on" / "ppid <16 hex>" the
+ * profile patch. Anything unrecognised is logged and ignored. */
 static int token_equals(const char *text, int length, const char *expected)
 {
     int index;
@@ -1715,6 +1728,12 @@ static void handle_control_line(const char *text, int length)
     }
     if (token_equals(text, length, "prev")) {
         queue_push(&viewAreaQueue, VIEW_AREA_REQUEST_PREVIOUS);
+        return;
+    }
+
+    if ((text[0] == 'p' || text[0] == 'P')
+        && length >= 4 && token_equals(text + 1, 3, "pid")) {
+        handle_ppid_command(text, length);
         return;
     }
 
@@ -2725,6 +2744,7 @@ int AirPlayReceiverSessionSetup(void *session,
 
     resolve_all_symbols();
     log_message("session-setup", "entered");
+    ensure_ppid_state();
 
     if (the_real_session_setup && !read_flag_setting("MIB3_SHIM_SKIP_REAL", 0))
         realResult = ((int (*)(void *, void *, void **, int))the_real_session_setup)(
@@ -2859,5 +2879,216 @@ int mib3_nt_close(int descriptor)
     arm_navigation_text_gate();
     return mib3_navtext_close(descriptor);
 }
+
+/* ---------------------------------------------------------------------------
+ * SECTION 21 - THE PPID PROFILE PATCH
+ *
+ * The head unit tells the phone a "Product Plan ID" at every identification,
+ * baked into its own binary, and the phone uses it to pick the vehicle
+ * capability profile that decides the Maps cluster canvas rate. This section
+ * arms that overwrite at shim init (right after symbol resolution, before
+ * the seam's own work) and re-reads the knob at every arming, so a live knob
+ * change takes effect the same way the other knobs do: on the next phone
+ * plug. The verify/patch/revert routine itself lives in mib3ppid.c and is
+ * driven verbatim by tests/run_ppid.sh against the pinned binary.
+ *
+ * Research record: MIB3_RE/FINDINGS_VM_PPID_2026-12-14.md (the patch table is
+ * its section 3.5) and MIB3_RE/FINDINGS_PPID_2026-12-14.md.
+ * ------------------------------------------------------------------------- */
+
+static void ppid_log(const char *message)
+{
+    log_message("ppid", message);
+}
+
+/* the module takes an untyped trampoline rather than a cast of the real
+ * prototype, so an ABI difference cannot hide (the same discipline as the
+ * navigation-text gate's hooks) */
+static int ppid_mprotect(void *address, unsigned long length, int protection)
+{
+    if (!mprotect_memory) return -1;
+    return mprotect_memory(address, length, protection);
+}
+
+#define CARPLAY_EXECUTABLE_PATH "/lge/app_rw/smartlink/carplay/carplay"
+
+/* the start address of a /proc/self/maps line, as hex */
+static unsigned long maps_line_start_address(const char *line)
+{
+    unsigned long value = 0;
+    int index = 0;
+
+    while (line[index]) {
+        char character = line[index];
+        int nibble;
+        if (character >= '0' && character <= '9')       nibble = character - '0';
+        else if (character >= 'a' && character <= 'f')   nibble = character - 'a' + 10;
+        else break;
+        value = value * 16 + (unsigned long)nibble;
+        index++;
+    }
+    return value;
+}
+
+/* field 3 of a maps line is the file offset; the load base is the mapping
+ * whose offset is zero */
+static int maps_line_offset_is_zero(const char *line)
+{
+    int field = 0;
+    unsigned long index = 0;
+
+    while (field < 2) {
+        if (!line[index]) return 0;
+        if (line[index] == ' ') {
+            while (line[index] == ' ') index++;
+            field++;
+            continue;
+        }
+        index++;
+    }
+    if (line[index] != '0') return 0;
+    while (line[index] == '0') index++;
+    return line[index] == ' ';
+}
+
+static int maps_line_names_carplay(const char *line)
+{
+    const char *wanted = " " CARPLAY_EXECUTABLE_PATH;
+    unsigned long index = 0;
+
+    while (line[index]) {
+        if (line[index] != wanted[0]) { index++; continue; }
+        {
+            unsigned long wantedIndex = 1;
+            while (wanted[wantedIndex] && line[index + wantedIndex] == wanted[wantedIndex])
+                wantedIndex++;
+            if (!wanted[wantedIndex]) {
+                const char *rest = line + index + wantedIndex;
+                if (rest[0] == '\0') return 1;
+                if (strcmp(rest, " (deleted)") == 0) return 1;
+            }
+        }
+        index++;
+    }
+    return 0;
+}
+
+/* One streaming pass over /proc/self/maps. The executable's own file-backed
+ * mapping at file offset 0 is the PIE load base: this binary's RX LOAD has
+ * vaddr == file offset, so runtime address = load base + vaddr. */
+static int carplay_load_base(unsigned long *baseOut)
+{
+    char line[320];
+    unsigned long lineLength = 0;
+    int descriptor;
+    int found = 0;
+
+    descriptor = open("/proc/self/maps", 0 /* read only */);
+    if (descriptor < 0) return 0;
+
+    for (;;) {
+        char chunk[1024];
+        long received = read(descriptor, chunk, sizeof(chunk));
+        long index;
+
+        if (received <= 0) break;
+        for (index = 0; index < received; index++) {
+            if (chunk[index] != '\n') {
+                if (lineLength < sizeof(line) - 1) line[lineLength++] = chunk[index];
+                continue;
+            }
+            line[lineLength] = '\0';
+            if (maps_line_offset_is_zero(line) && maps_line_names_carplay(line)) {
+                *baseOut = maps_line_start_address(line);
+                found = 1;
+            }
+            lineLength = 0;
+        }
+    }
+    close(descriptor);
+    return found;
+}
+
+static int ppid_base_lookup_failed = 0;
+
+static void ensure_ppid_state(void)
+{
+    static int moduleIsInstalled = 0;
+    unsigned long base;
+
+    if (!moduleIsInstalled) {
+        mib3_ppid_install(ppid_log, ppid_mprotect,
+                          4096 /* the unit kernel's page size, proven in the
+                                * rootkeep VM: MIB3_RE/data/PPID_VM_20261214/,
+                                * 4K-granular mprotect passed 15/15 on 4.4.115 */,
+                          5  /* PROT_READ|PROT_EXEC: this binary packs .text and
+                              * .rodata into ONE R E LOAD, so both patch pages
+                              * are r-xp and both restore to it (tools/ppid_proof.py
+                              * asserts the segment flags) */,
+                          5  /* the instruction page, same R E LOAD */);
+        moduleIsInstalled = 1;
+    }
+
+    if (!mib3_ppid_base_known()) {
+        if (ppid_base_lookup_failed) return;
+        if (!carplay_load_base(&base)) {
+            ppid_base_lookup_failed = 1;
+            log_message("ppid", "no /proc/self/maps entry for " CARPLAY_EXECUTABLE_PATH
+                                " -- the profile patch stays off on this boot");
+            return;
+        }
+        mib3_ppid_set_base((void *)base);
+    }
+    mib3_ppid_reconcile();
+}
+
+/* "ppid" -> one state line; "ppid off" / "ppid on" / "ppid <16 hex>" ->
+ * write the knob, then reconcile, so the knob stays the one source of truth
+ * and the next plug reproduces the last-commanded state. */
+static void handle_ppid_command(const char *text, int length)
+{
+    char argument[24];
+    unsigned long argumentLength = 0;
+    unsigned long index = 4;      /* past "ppid" */
+
+    while (index < (unsigned long)length && (text[index] == ' ' || text[index] == '\t'))
+        index++;
+    while (index < (unsigned long)length && argumentLength < sizeof(argument) - 1) {
+        if (text[index] == ' ' || text[index] == '\t') break;
+        argument[argumentLength++] = text[index++];
+    }
+    argument[argumentLength] = '\0';
+
+    ensure_ppid_state();
+    if (!mib3_ppid_base_known()) {
+        log_message("ppid", "command refused: the carplay load base is unknown");
+        return;
+    }
+
+    if (!argument[0]) { mib3_ppid_report(); return; }
+    if (strcmp(argument, "off") == 0 || strcmp(argument, "0") == 0) {
+        setenv("MIB3_SHIM_PPID", "off", 1);
+    } else if (strcmp(argument, "on") == 0 || strcmp(argument, "1") == 0) {
+        setenv("MIB3_SHIM_PPID", "on", 1);
+    } else {
+        char probe[17];
+        if (mib3_ppid_knob(argument, probe) != PP_KNOB_CUSTOM) {
+            char message[96];
+            textBuffer buffer = { message, sizeof(message) - 2, 0 };
+            message[0] = '\0';
+            text_buffer_append_string(&buffer, "command refused: expected off, on or 16");
+            text_buffer_append_string(&buffer, " hex chars, not: ");
+            text_buffer_append_string(&buffer, argument);
+            log_message("ppid", message);
+            return;
+        }
+        setenv("MIB3_SHIM_PPID", argument, 1);
+    }
+
+    ppid_base_lookup_failed = 0;      /* an explicit command retries the base */
+    (void)mib3_ppid_reconcile();
+    log_message("ppid", "knob set from the control inbox; the state line follows");
+}
+
 
 

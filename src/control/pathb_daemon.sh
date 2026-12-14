@@ -515,7 +515,20 @@ knobs_once(){   # once per carplay process, never per session (it is a ptrace)
     #                 inert, because its default is off, and the bands
     #                 return; the revert is to set it to off and replug the
     #                 phone.
+    #   PPID=...      the Apple Product Plan ID the head unit declares at
+    #                 identification, which the phone matches against its
+    #                 vehicle capability profile -- the profile that lifts
+    #                 the Maps cluster canvas from its base 15 to a
+    #                 sustained 30.  The shim overwrites the baked strings
+    #                 and the transmit-length instruction in carplay's own
+    #                 private memory (mib3ppid.c); the value must equal
+    #                 MIB3_PPID_TARGET_DEFAULT in src/mib3_shared.h, and
+    #                 tests/run_ppid.sh P9 enforces that both lists carry
+    #                 the knob word "on" (the value itself lives ONLY in the
+    #                 define).  The effect starts at the next
+    #                 identification, i.e. the next plug; "off" reverts.
     for _kv in MIB3_SHIM_FPS=60 \
+               MIB3_SHIM_PPID=on \
                MIB3_SHIM_VIEWAREAS=1 \
                MIB3_SHIM_VA_COUNT=4 \
                MIB3_SHIM_VA_VISIBLE=0 \
@@ -531,7 +544,7 @@ knobs_once(){   # once per carplay process, never per session (it is a ptrace)
       /usr/bin/python /tmp/kit/target_env.py "$_cp" "$_kv" >/dev/null 2>&1
     done
     KNOBS_PID=$_cp
-    log "prepare: shim knobs set for carplay pid $_cp (sink=helper fps=60 navtext=filter safearea=v2(400@y10) VA_INITIAL=2, MHI2 scene)"
+    log "prepare: shim knobs set for carplay pid $_cp (sink=helper fps=60 navtext=filter ppid=on safearea=v2(400@y10) VA_INITIAL=2, MHI2 scene)"
   fi
 }
 

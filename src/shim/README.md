@@ -10,7 +10,13 @@ process; no LG binary is modified.
 - the self-contained type-111 receiver with chacha/AES decrypt;
 - the AU-socket hop (`MIB3_SHIM_SINK=helper` → `bin/mib3clusterstream`, the RTP/TS sender);
 - the command channel (showUI / forceKeyFrame / updateViewArea / zoom / appearance);
-- the control inbox + wheel lane, and the librsic crash guard.
+- the control inbox + wheel lane, and the librsic crash guard;
+- the PPID profile patch (`mib3ppid.c`): rewrites the baked Apple Product Plan
+  ID — three strings plus the default branch's transmit-length instruction —
+  in carplay's own private memory, so the phone selects the vehicle
+  capability profile that runs the Maps cluster canvas at a sustained 30.
+  RAM-only, content-verified, reversible; the knob and contract are in
+  `docs/development/ppid-profile.md`.
 
 `MIB3_SHIM_SINK` is `off` | `helper` only; anything else is refused with a loud log line.
 
@@ -26,7 +32,9 @@ stick breadcrumbs, and an out-of-process helper socket.
 
 ## Files
 - `mib3shim.c` — the shim (interposes the three seams + the type-111 receiver + the sink dispatcher).
-- `mib3helper.h` — the shim↔helper frame protocol.
+- `mib3navtext.c` — the nav-text gate (drops carplay's guidance records to simplenav).
+- `mib3ppid.c` — the PPID profile patch (verify / apply / revert, dual-built for the bench).
+- `../mib3_shared.h` — the cross-binary contracts, including `MIB3_PPID_TARGET_DEFAULT`.
 - `build.sh` — cross-builds `bin/mib3shim.so` (needs `brew llvm` + `brew lld`).
 
 ## What it hooks (verified against R8830L, `libAirPlay.so` 320.17.4)

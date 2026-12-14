@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
- * instrument_cluster_shim.h
+ * mib3shim.h
  *
- * The vocabulary of instrument_cluster_shim.c: the six symbols the injector
+ * The vocabulary of mib3shim.c: the six symbols the injector
  * repoints, the C library declarations the shim borrows, the CoreFoundation
  * object and function shapes, and every constant.
  *
@@ -69,7 +69,6 @@ extern int *__errno_location(void);
 extern void *opendir(const char *path);
 extern void *readdir(void *directoryStream);
 extern int closedir(void *directoryStream);
-
 /* ---- constants -------------------------------------------------------- */
 
 #define ERROR_NUMBER (*__errno_location())
@@ -203,6 +202,8 @@ typedef int  (*chachaKeyDeriveFunction)(void *, signedWord, int, int, void *);
 
 typedef int  (*sendCommandFunction)(void *, void *, void *, void *);
 
+typedef int  (*mprotectFunction)(void *, unsigned long, int);
+
 typedef struct {
     char *characters;
     unsigned long capacity;
@@ -325,6 +326,7 @@ static cipherVerifyFunction       chaCha_verify;
 static aesInitialiseFunction      aes_counters_initialise;
 static aesUpdateFunction          aes_counters_advance;
 static sendCommandFunction        send_command_to_phone;
+static mprotectFunction           mprotect_memory;
 static void *the_real_add_screen_display;
 static void *the_real_session_setup;
 static void *the_real_copy_server_info;

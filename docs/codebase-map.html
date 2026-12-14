@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mib3shim.c — anatomy</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#151b23; --panel2:#1b232d; --line:#2a3441;
+    --ink:#e6edf3; --dim:#8b98a8; --faint:#5d6b7c;
+    --found:#4a6fa5; --advert:#8a6fa8; --session:#3f8f76;
+    --wire:#c08a3e; --seam:#b0554e;
+    --found-l:#7fa6dd; --advert-l:#b79ad3; --session-l:#6fc4a8;
+    --wire-l:#e0b070; --seam-l:#e08680;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; background:var(--bg); color:var(--ink);
+    font:15px/1.55 ui-sans-serif,-apple-system,"SF Pro Text",Segoe UI,Roboto,sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:1120px;margin:0 auto;padding:48px 28px 96px}
+  code,.mono{font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace}
+  h1{font-size:30px;line-height:1.2;margin:0 0 10px;letter-spacing:-.02em}
+  h1 code{font-size:26px;color:#fff}
+  .sub{color:var(--dim);font-size:16px;max-width:74ch;margin:0}
+  .rule{height:1px;background:var(--line);margin:36px 0}
+
+  /* ---------- hero flow ---------- */
+  .flow{display:grid;grid-template-columns:1fr 1.55fr 1fr;gap:18px;align-items:center;margin-top:34px}
+  .node{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+  .node .k{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--faint);margin-bottom:6px}
+  .node .t{font-weight:600;font-size:14px}
+  .node .d{color:var(--dim);font-size:12.5px;margin-top:4px}
+  .proc{border-color:#33475e;background:linear-gradient(180deg,#1a2430,#141b23)}
+  .proc .k{color:var(--wire-l)}
+  .stages{display:flex;flex-direction:column;gap:8px}
+  .stage{background:var(--panel2);border:1px solid var(--line);border-left:3px solid var(--seam);border-radius:6px;padding:8px 12px;font-size:13px;display:flex;justify-content:space-between;gap:10px}
+  .stage b{font-weight:600}
+  .stage span{color:var(--dim);font-family:ui-monospace,Menlo,monospace;font-size:11.5px}
+  .arrow{text-align:center;color:var(--faint);font-size:20px;line-height:1}
+
+  /* ---------- legend ---------- */
+  .legend{display:flex;flex-wrap:wrap;gap:8px 20px;margin:30px 0 14px;font-size:12.5px;color:var(--dim)}
+  .legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:7px;vertical-align:1px}
+
+  /* ---------- anatomy stack ---------- */
+  .stack{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#101720}
+  .chap{display:flex;align-items:center;gap:12px;padding:12px 16px;background:#131b24;border-top:1px solid var(--line)}
+  .chap:first-child{border-top:0}
+  .chap .n{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--faint)}
+  .chap .name{font-weight:600;font-size:14px}
+  .chap .rng{margin-left:auto;color:var(--faint);font-family:ui-monospace,Menlo,monospace;font-size:11.5px}
+
+  .blk{display:grid;grid-template-columns:5px 1fr;border-top:1px solid #1d2530}
+  .blk:hover{background:#161f29}
+  .bar{background:var(--c)}
+  .body{padding:11px 16px 13px;min-height:0}
+  .head{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+  .title{font-weight:600;font-size:14px;color:#fff}
+  .lines{color:var(--faint);font-family:ui-monospace,Menlo,monospace;font-size:11px}
+  .size{margin-left:auto;color:var(--faint);font-family:ui-monospace,Menlo,monospace;font-size:11px}
+  .desc{color:var(--dim);font-size:13px;margin-top:3px;max-width:88ch}
+  .fns{margin-top:8px;display:flex;flex-wrap:wrap;gap:5px}
+  .fns code{font-size:11px;color:var(--c-l);background:#0e151d;border:1px solid #24303d;border-radius:4px;padding:1.5px 6px;white-space:nowrap}
+
+  /* ---------- seams ---------- */
+  .seams{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:18px}
+  .seam{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;position:relative;overflow:hidden}
+  .seam::before{content:"";position:absolute;inset:0 auto 0 0;width:3px;background:var(--seam)}
+  .seam .idx{font-size:11px;color:var(--faint);letter-spacing:.12em}
+  .seam .fn{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;color:var(--seam-l);margin:6px 0 8px;word-break:break-word}
+  .seam .what{font-size:13px;color:var(--dim)}
+  .seam .tick{margin-top:10px;font-size:12px;color:var(--ink);background:#0e151d;border-radius:5px;padding:6px 8px;border:1px solid #24303d}
+
+  /* ---------- state table ---------- */
+  table{width:100%;border-collapse:collapse;margin-top:14px;font-size:13.5px}
+  th{text-align:left;font-weight:600;font-size:11.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--faint);padding:0 10px 8px 0;border-bottom:1px solid var(--line)}
+  td{padding:9px 10px 9px 0;border-bottom:1px solid #1b232d;vertical-align:top;color:var(--dim)}
+  td:first-child{color:var(--ink);font-family:ui-monospace,Menlo,monospace;font-size:12px;white-space:nowrap}
+  td.ok{color:var(--session-l)}
+
+  h2{font-size:13px;letter-spacing:.12em;text-transform:uppercase;color:var(--faint);margin:44px 0 6px;font-weight:600}
+  .note{background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--seam);border-radius:8px;padding:14px 16px;color:var(--dim);font-size:13.5px;margin-top:16px}
+  .note b{color:var(--ink)}
+  @media (max-width:820px){
+    .flow{grid-template-columns:1fr}
+    .arrow{transform:rotate(90deg)}
+    .seams{grid-template-columns:1fr}
+    .wrap{padding:28px 16px 64px}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <h1><code>mib3shim.c</code></h1>
+  <p class="sub">4,459 lines in one file. Its whole job: convince the iPhone that the car has a second screen,
+  receive that screen's video, and hand it out of the process without ever touching CarPlay's own painting.</p>
+
+  <!-- HERO -->
+  <div class="flow">
+    <div class="node">
+      <div class="k">Outside</div>
+      <div class="t">iPhone</div>
+      <div class="d">Offers a cluster stream only if a type-111 display was advertised.</div>
+    </div>
+    <div class="stages">
+      <div class="stage"><b>1 · advert</b><span>AddScreenDisplay</span></div>
+      <div class="stage"><b>2 · schema</b><span>AirPlayCopyServerInfo</span></div>
+      <div class="stage"><b>3 · session</b><span>SessionSetup → own_listen</span></div>
+      <div class="stage"><b>4 · stream</b><span>cluster_thread</span></div>
+      <div class="stage"><b>5 · exit</b><span>helper socket</span></div>
+    </div>
+    <div class="node proc">
+      <div class="k">Inside carplay · this file</div>
+      <div class="t">shim → sender</div>
+      <div class="d">Frames leave over a Unix socket. No display call, no decoder, no drawing.</div>
+    </div>
+  </div>
+
+  <div class="legend">
+    <span><i style="background:var(--found)"></i>Foundation — runtime, logging, symbols</span>
+    <span><i style="background:var(--advert)"></i>Advert &amp; schema — what the car claims</span>
+    <span><i style="background:var(--session)"></i>Session &amp; commands — steering the phone</span>
+    <span><i style="background:var(--wire)"></i>Wire — the actual bytes</span>
+    <span><i style="background:var(--seam)"></i>Seams &amp; safety</span>
+  </div>
+
+  <!-- ANATOMY -->
+  <div class="stack">
+
+    <div class="chap"><span class="n">A</span><span class="name">Foundation</span><span class="rng">1 – 730 · 730 lines</span></div>
+    <div class="blk" style="--c:var(--found);--c-l:var(--found-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">Ground rules</span><span class="lines">1–127</span><span class="size">127</span></div>
+        <div class="desc">No <code>#include</code>. Own integer types, opaque CoreFoundation handles, libc declared by hand. The two-tier
+        symbol resolver <code>R()</code>: try <code>RTLD_NEXT</code>, fall back to <code>RTLD_DEFAULT</code> — because a library injected
+        into a <em>running</em> process lands last, where <code>RTLD_NEXT</code> finds nothing.</div>
+        <div class="fns"><code>R</code></div>
+      </div>
+    </div>
+    <div class="blk" style="--c:var(--found);--c-l:var(--found-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">A libc, 200 lines of it</span><span class="lines">128–266</span><span class="size">139</span></div>
+        <div class="desc">A tiny buffer writer stands in for <code>printf</code> (the file cannot link stdio). Everything logs as
+        <code>key=value</code> pairs to one fd, because the log <em>is</em> the debugger on a car you cannot attach to.
+        <code>ctl5_dump</code> decodes the phone's own binary-plist telemetry.</div>
+        <div class="fns"><code>bch</code><code>bs</code><code>bu64</code><code>bhex</code><code>log_open</code><code>logline</code><code>logkv</code><code>hit</code><code>ctl5_resolve</code><code>ctl5_dump</code></div>
+      </div>
+    </div>
+    <div class="blk" style="--c:var(--found);--c-l:var(--found-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">Breadcrumbs</span><span class="lines">267–328</span><span class="size">62</span></div>
+        <div class="desc">The unit reboots on a bad CarPlay; tmpfs dies with it. So each risky step writes <em>and fsyncs</em> a line
+        to the USB stick. Whatever is last in that file is the step that killed the car.</div>
+        <div class="fns"><code>bc_pick_path</code><code>bc</code></div>
+      </div>
+    </div>
+    <div class="blk" style="--c:var(--found);--c-l:var(--found-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">The AU hop (shim side)</span><span class="lines">329–591</span><span class="size">263</span></div>
+        <div class="desc">The only exit door. Connect to the sender's socket, write framed records, and obey two bounds:
+        a per-record <em>wait</em> budget and a dead-consumer <em>stall</em> cap. Deliberately lossless — a dropped access unit
+        here corrupts the picture, it does not merely cost a frame. Reconnects are refused on a static map.</div>
+        <div class="fns"><code>helper_path</code><code>helper_connect</code><code>helper_reattach_pump</code><code>hlp_wait_ms</code><code>hlp_stall_ms</code><code>hlp_drop_log</code><code>send_all</code><code>helper_feed</code><code>helper_close</code></div>
+      </div>
+    </div>
+    <div class="blk" style="--c:var(--found);--c-l:var(--found-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">The symbol table</span><span class="lines">592–730</span><span class="size">139</span></div>
+        <div class="desc">One <code>resolve()</code> fills every function pointer: CoreFoundation, LG's exported receiver API, the unit's own
+        ChaCha/AES primitives, libc. Nothing is linked, so a missing symbol is a null check at use, not a load failure.</div>
+        <div class="fns"><code>resolve</code><code>p_SendCommand</code><code>p_CF*</code><code>p_malloc</code><code>p_clock_gettime</code></div>
+      </div>
+    </div>
+
+    <div class="chap"><span class="n">B</span><span class="name">Advert &amp; schema — what the car claims</span><span class="rng">731 – 2172 · 1,442 lines</span></div>
+    <div class="blk" style="--c:var(--advert);--c-l:var(--advert-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">The gate, plus dict helpers</span><span class="lines">731–1043</span><span class="size">313</span></div>
+        <div class="desc">Nothing seams-related happens unless <code>PART1/mib3shim.enable</code> exists on the stick — pull the stick and
+        the next session is inert. Alongside it, the set-and-release wrappers that make raw CF calls survivable.</div>
+        <div class="fns"><code>env_on</code><code>env_num</code><code>marker_at</code><code>marker_present</code><code>gate_active</code><code>last_dict</code><code>sstr</code><code>dseti</code><code>dsetv</code><code>dseto</code><code>dgetk</code><code>dgeti64k</code></div>
+      </div>
+    </div>
+    <div class="blk" style="--c:var(--advert);--c-l:var(--advert-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">Cluster geometry</span><span class="lines">1044–1119</span><span class="size">76</span></div>
+        <div class="desc">One resolver for pixel size, physical size, FPS and density, so the advert can never disagree with itself.
+        The panel's true size is not in the unit's static data — this is env-driven on purpose.</div>
+        <div class="fns"><code>cluster_geom</code><code>geom_round8</code><code>geom_density_milli</code></div>
+      </div>
+    </div>
+    <div class="blk" style="--c:var(--advert);--c-l:var(--advert-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">View areas</span><span class="lines">1120–1502</span><span class="size">383</span></div>
+        <div class="desc">The hardest-won part. iOS silently discards a safe-area box that falls outside its own limits, so the file
+        contains a <em>reconstruction of CarPlay's classifier</em> and derives three safe layouts from it, with a "near the cliff"
+        warning for boxes that would pass on a desk and fail in the car.</div>
+        <div class="fns"><code>va_parse_rect</code><code>va_scale_milli</code><code>va_class_of</code><code>va_class_near_cliff</code><code>va_fit</code><code>va_in_frame</code><code>va_preset_rect</code><code>va_rect_at</code><code>va_build_one</code><code>va_build</code></div>
+      </div>
+    </div>
+    <div class="blk" style="--c:var(--advert);--c-l:var(--advert-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">The bridge into <code>/info</code></span><span class="lines">1503–1580</span><span class="size">78</span></div>
+        <div class="desc">The advert seam can only reach the <code>displays</code> array and cannot add a sibling key. This block
+        annotates the appended dict with type-111, the scene URL and the view areas — the last thing the advert seam can do.</div>
+        <div class="fns"><code>add_cluster_fields</code></div>
+      </div>
+    </div>
+    <div class="blk" style="--c:var(--advert);--c-l:var(--advert-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title"><code>/info</code> completion</span><span class="lines">1581–2024</span><span class="size">444</span></div>
+        <div class="desc">The largest descriptive block: upgrades both display dicts to the modern CarKit schema — uid, properties,
+        non-empty initial video streams, adjacent view areas, corner masks, night mode — and adds the top-level
+        <code>displayPanels</code> and <code>extendedFeatures</code>. Shapes checked against the iOS side, not guessed.</div>
+        <div class="fns"><code>info_keys_init</code><code>dump_cf</code><code>dump_known</code><code>array_has_cluster</code><code>mk_stream</code><code>mk_stream_array</code><code>info_complete_entry</code><code>panels_build</code><code>info_complete</code></div>
+      </div>
+    </div>
+    <div class="blk" style="--c:var(--advert);--c-l:var(--advert-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">The self-check</span><span class="lines">2025–2172</span><span class="size">148</span></div>
+        <div class="desc">Before serialising, the dict is audited against the same rules the phone will apply. A malformed advert is
+        worse than no advert: the phone accepts it and then renders nothing, with no error anywhere.</div>
+        <div class="fns"><code>ic_in_frame</code><code>ic_arr_has</code><code>info_check</code></div>
+      </div>
+    </div>
+
+    <div class="chap"><span class="n">C</span><span class="name">Session &amp; commands — steering the phone</span><span class="rng">2173 – 3096 · 924 lines</span></div>
+    <div class="blk" style="--c:var(--session);--c-l:var(--session-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">Commands to the phone</span><span class="lines">2173–2450</span><span class="size">278</span></div>
+        <div class="desc">Every outbound command goes through one shipper with a completion slot and a per-type counter, so a single
+        grep answers "is the command channel healthy". Without showUI + forceKeyFrame the phone connects and sends no video at all.</div>
+        <div class="fns"><code>cmd_ack_name</code><code>cmd_completion</code><code>cmd_ack_take</code><code>ship_cmd_i</code><code>ship_cmd</code><code>cmd_params_uuid</code><code>cluster_send_showui</code><code>cluster_send_forcekeyframe</code></div>
+      </div>
+    </div>
+    <div class="blk" style="--c:var(--session);--c-l:var(--session-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">Recovery points</span><span class="lines">2451–2593</span><span class="size">143</span></div>
+        <div class="desc">The field bug that looked like everything else. The phone sends almost no keyframes; the ECU needs one every
+        few hundred ms. So the shim <em>asks</em> on a cadence, but only while video flows and no keyframe has arrived. The comment
+        block is a measured table, not a theory.</div>
+        <div class="fns"><code>mono_ms</code><code>cluster_showui_retry</code><code>cluster_idr_pump</code><code>cluster_wait_frame</code><code>cluster_send_nightmode</code><code>night_flag_update</code></div>
+      </div>
+    </div>
+    <div class="blk" style="--c:var(--session);--c-l:var(--session-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">Re-framing</span><span class="lines">2594–2663</span><span class="size">70</span></div>
+        <div class="desc">Scroll/pan and zoom change which slice of the map the phone draws. This is the command that re-frames the
+        cluster scene without restarting the stream.</div>
+        <div class="fns"><code>cluster_send_viewarea</code></div>
+      </div>
+    </div>
+    <div class="blk" style="--c:var(--session);--c-l:var(--session-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">Appearance</span><span class="lines">2664–2710</span><span class="size">47</span></div>
+        <div class="desc">Finer than day/night: per-surface map mode and styling, armed to fire once at the first keyframe so it
+        never lands before the phone has a surface to style.</div>
+        <div class="fns"><code>cluster_send_appearance</code><code>cluster_send_appearance_armed</code></div>
+      </div>
+    </div>
+    <div class="blk" style="--c:var(--session);--c-l:var(--session-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">Control inbox, wheel, zoom</span><span class="lines">2711–3096</span><span class="size">386</span></div>
+        <div class="desc">A listener thread accepts one line of text per request — zoom steps from the steering wheel, view-area
+        picks, appearance changes — and queues them. Queues are tiny, non-blocking, and drained by the stream thread; the same
+        entry points double as the bench surface, which is why every one has a <code>mib3shim_*</code> twin.</div>
+        <div class="fns"><code>zoom_push</code><code>zoom_pop</code><code>cluster_send_zoom</code><code>va_push</code><code>ap_push</code><code>tok_eq</code><code>ctl_handle_line</code><code>zoom_listen_thread</code><code>zoom_listen_start</code><code>mib3shim_*_pump</code></div>
+      </div>
+    </div>
+
+    <div class="chap"><span class="n">D</span><span class="name">Wire — the actual bytes</span><span class="rng">3097 – 3705 · 609 lines</span></div>
+    <div class="blk" style="--c:var(--wire);--c-l:var(--wire-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">AVCC ↔ Annex-B</span><span class="lines">3097–3179</span><span class="size">83</span></div>
+        <div class="desc">The phone speaks length-prefixed H.264; the decoders downstream want start codes. This converts the config
+        record once and rewrites each access unit in place, also tagging which ones are keyframes.</div>
+        <div class="fns"><code>avcc_config_to_annexb</code><code>avcc_prepare</code></div>
+      </div>
+    </div>
+    <div class="blk" style="--c:var(--wire);--c-l:var(--wire-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">The receiver engine</span><span class="lines">3180–3490</span><span class="size">311</span></div>
+        <div class="desc">One thread per session, reading the phone's stream socket: opcode 0 = encrypted video, 1 = codec config,
+        2/4/5 = inert by construction (proven against the shipped binary, not assumed), anything else = unknown. Decrypts,
+        converts, feeds the AU socket, and closes it on exit so the decoder sees end-of-stream instead of replaying a stale map.</div>
+        <div class="fns"><code>cluster_thread</code><code>cl_ctx</code></div>
+      </div>
+    </div>
+    <div class="blk" style="--c:var(--wire);--c-l:var(--wire-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">Our own listener + the port chain</span><span class="lines">3491–3569</span><span class="size">79</span></div>
+        <div class="desc">Wildcard bind, then try ports in order: the knob, then the one port inside the car's firewall allowlist, then the
+        native alt, then ephemeral. The comment records the firewall rule that makes the ordering non-negotiable.</div>
+        <div class="fns"><code>own_listen</code></div>
+      </div>
+    </div>
+    <div class="blk" style="--c:var(--wire);--c-l:var(--wire-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">Second screen setup</span><span class="lines">3570–3705</span><span class="size">136</span></div>
+        <div class="desc">Reproduces the unit's own screen setup for type 111 through the exported screen API — because the stock
+        dispatcher handles 100/101/102/110 and drops 111, and the session holds exactly one screen. Then appends the descriptor
+        and starts the thread.</div>
+        <div class="fns"><code>cluster_setup</code><code>mib3shim_cluster_setup</code><code>mib3shim_gate_active</code></div>
+      </div>
+    </div>
+
+    <div class="chap"><span class="n">E</span><span class="name">Seams &amp; safety — where the world touches this file</span><span class="rng">3706 – 4459 · 754 lines</span></div>
+    <div class="blk" style="--c:var(--seam);--c-l:var(--seam-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">The nav-text gate (glue)</span><span class="lines">3706–3814</span><span class="size">109</span></div>
+        <div class="desc">Three libc call slots inside the <code>carplay</code> binary — not Apple or LG seams — arm the gate in
+        <code>mib3navtext.c</code>. The header explains why: the address and arrival-time bands the cluster draws around the map belong
+        to the car and arrive as text on a separate socket.</div>
+        <div class="fns"><code>navtext_real</code><code>navtext_arm</code><code>mib3_nt_connect</code><code>mib3_nt_send</code><code>mib3_nt_close</code></div>
+      </div>
+    </div>
+    <div class="blk" style="--c:var(--seam);--c-l:var(--seam-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">Run banner</span><span class="lines">3815–3901</span><span class="size">87</span></div>
+        <div class="desc">Prints the live configuration once. Every field report starts with this banner, so ambiguous runs stop being a
+        debate about what was actually set.</div>
+        <div class="fns"><code>run_banner</code></div>
+      </div>
+    </div>
+    <div class="blk" style="--c:var(--seam);--c-l:var(--seam-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">Seam 1 — the advert</span><span class="lines">3902–4019</span><span class="size">118</span></div>
+        <div class="desc">LG calls it once for the main screen. Forward that call, then call the real function a second time with
+        cluster geometry, then annotate the dict it just appended. It has no <code>type</code> argument — hence the annotation.</div>
+        <div class="fns"><code>AirPlayInfoArrayAddScreenDisplay</code></div>
+      </div>
+    </div>
+    <div class="blk" style="--c:var(--seam);--c-l:var(--seam-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">Seam 2 — the session</span><span class="lines">4020–4174</span><span class="size">155</span></div>
+        <div class="desc">Log the request, optionally add the feature negotiation, then reverse the stock's decision about type 111:
+        where the unit would drop it, own it. Every failure path forwards to the real handler, never the reverse.</div>
+        <div class="fns"><code>AirPlayReceiverSessionSetup</code></div>
+      </div>
+    </div>
+    <div class="blk" style="--c:var(--seam);--c-l:var(--seam-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">Seam 3 — <code>/info</code></span><span class="lines">4175–4240</span><span class="size">66</span></div>
+        <div class="desc">Receives the mutable dict right before the unit serialises it and publishes nothing unless a type-111 entry
+        is genuinely present. One knob ablates the whole block.</div>
+        <div class="fns"><code>AirPlayCopyServerInfo</code><code>mib3shim_complete_info</code><code>mib3shim_info_check</code></div>
+      </div>
+    </div>
+    <div class="blk" style="--c:var(--seam);--c-l:var(--seam-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">The sink dispatcher</span><span class="lines">4241–4315</span><span class="size">75</span></div>
+        <div class="desc">The one place frames may leave the process — and the reason the black-screen reset cannot repeat. Default off.
+        Stood up on the receiver thread, never in the setup seam. Stale knobs naming the removed in-process paths are refused loudly.</div>
+        <div class="fns"><code>sink_resolve</code><code>sink_start</code><code>sink_feed</code></div>
+      </div>
+    </div>
+    <div class="blk" style="--c:var(--seam);--c-l:var(--seam-l)">
+      <div class="bar"></div><div class="body">
+        <div class="head"><span class="title">The crash guard</span><span class="lines">4316–4459</span><span class="size">144</span></div>
+        <div class="desc">A stock fault: on teardown an unsubscribe acknowledgement is delivered to an already-freed callback, and LG's
+        crash policy reboots the unit. The guard intercepts the subscribe-client's dispatch entry points and mutes them for the rest
+        of the process lifetime — armed only while the stick marker is present.</div>
+        <div class="fns"><code>guard_armed</code><code>guard_real</code><code>guard_note_set</code><code>guard_maybe_drop</code><code>WsSubscribeClient::*</code><code>WsClientImpl::*</code></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- SEAMS -->
+  <h2>Three functions, three patches</h2>
+  <p class="sub" style="font-size:14px">The injector repoints exactly three GOT slots in the live process. Everything else in the
+  4,459 lines is machinery hanging off one of them.</p>
+  <div class="seams">
+    <div class="seam">
+      <div class="idx">SEAM 1</div>
+      <div class="fn">AirPlayInfoArrayAddScreenDisplay</div>
+      <div class="what">"Here is the display list." Called once by LG for the main screen.</div>
+      <div class="tick">→ call real · call real again with cluster geometry · annotate</div>
+    </div>
+    <div class="seam">
+      <div class="idx">SEAM 2</div>
+      <div class="fn">AirPlayReceiverSessionSetup</div>
+      <div class="what">"Here is the stream request." Stock handles 100/101/102/110 and drops 111.</div>
+      <div class="tick">→ own the type-111 screen · listen · thread</div>
+    </div>
+    <div class="seam">
+      <div class="idx">SEAM 3</div>
+      <div class="fn">AirPlayCopyServerInfo</div>
+      <div class="what">"Here is the capability document." Last chance to add top-level keys.</div>
+      <div class="tick">→ complete schema · audit · publish</div>
+    </div>
+  </div>
+
+  <!-- STATE -->
+  <h2>What lives where</h2>
+  <table>
+    <thead><tr><th>State</th><th>Lifetime</th><th>Why it is shaped that way</th></tr></thead>
+    <tbody>
+      <tr><td>cl_ctx</td><td>one per session</td><td>Created per setup and freed by its own thread. The thread reads only this — a later setup cannot overwrite an older session's key.</td></tr>
+      <tr><td>g_lsock_gen</td><td>per setup</td><td>Ownership of the listener. Ports/fds are reused by the kernel, so the generation token is the only correct test.</td></tr>
+      <tr><td>cl_thread_gen</td><td>per session</td><td>A second, separate token for the AU socket. Deliberately independent: a thread can be newest for one and not the other.</td></tr>
+      <tr><td>g_*_ms</td><td>process</td><td>Command cadence clocks. Cheap to keep global, harmless to share.</td></tr>
+      <tr><td>info_keys_*</td><td>process</td><td>Built once, never released — bounded and reused on every <code>/info</code>.</td></tr>
+      <tr><td class="ok">g_sink</td><td>process, resolved once</td><td>Default off. Anything unrecognised is refused, so a typo cannot re-arm the path that reset the unit.</td></tr>
+    </tbody>
+  </table>
+
+  <div class="note">
+    <b>What this file deliberately does not do:</b> it never decodes, never allocates a surface, and never calls a display API.
+    It produces compressed H.264 and hands it to a different process. That separation is the whole safety story — the thing that
+    once blacked the centre screen and rebooted the car was the shim trying to paint.
+  </div>
+
+</div>
+</body>
+</html>

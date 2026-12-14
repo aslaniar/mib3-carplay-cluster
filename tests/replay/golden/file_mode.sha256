@@ -1,0 +1,2 @@
+c55c15b1bea15dcaf330845a2699987412b1ee4265841e97f73669fb481cc9d9  file_mode.golden
+command: --in tests/fixtures/pathb_base.264 --out file:<out> --gap-ms 1 --fps 30

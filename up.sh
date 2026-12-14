@@ -28,9 +28,10 @@ set -u
 
 # ---- the pinned builds (field-verified on the car) -------------------------
 # The shim is the build with the cluster nav-text gate (the address and
-# arrival-time bands) and the tuned safe area; both are field-verified.
-SHIM_PIN=c789666fa9fccfcad45a5607e5785482
-SENDER_PIN=bd8c1f20615985bcd54b127ff498b194
+# arrival-time bands), the tuned safe area, and the PPID profile patch
+# (mib3ppid.c -- the Maps cluster canvas at a sustained 30).
+SHIM_PIN=c9355f5436d18d189e25013bdffc2ca2
+SENDER_PIN=2e8e9f98e460bcd77e8d135dc8bc5829
 WHEEL_PIN=e689515fc20a701f0e84d62d9dcd6251
 
 KIT=/tmp/kit
@@ -120,7 +121,13 @@ fi
 # them here, right after the injection and before a plug, so the first session
 # is correct.  This is the same list as knobs_once in
 # src/control/pathb_daemon.sh and the two must stay in step
-# (tests/run_navtext.sh N12 checks that they are).
+# (tests/run_navtext.sh N12 and tests/run_ppid.sh P9 check that they are).
+# PPID names the Apple Product Plan ID the head unit declares at
+# identification; it is what the phone matches against its vehicle
+# capability profile, and the profile is what lifts the Maps cluster canvas
+# from its base 15 to a sustained 30.  The value must stay equal to
+# MIB3_PPID_TARGET_DEFAULT in src/mib3_shared.h (the bench enforces that
+# too); the effect starts on the phone's next plug, and "off" reverts it.
 knobs() {
   _cp=$(pidof carplay 2>/dev/null | awk '{print $1}')
   [ -n "${_cp:-}" ] || { warn "knobs: carplay is not running -- the daemon will set them at prepare"; return 0; }
@@ -129,6 +136,7 @@ knobs() {
   for _kv in MIB3_SHIM_SINK=helper \
              MIB3_SHIM_FPS=60 \
              MIB3_SHIM_NAVTEXT=filter \
+             MIB3_SHIM_PPID=on \
              MIB3_SHIM_VIEWAREAS=1 \
              MIB3_SHIM_VA_COUNT=4 \
              MIB3_SHIM_VA_VISIBLE=0 \
@@ -142,7 +150,7 @@ knobs() {
              MIB3_SHIM_CMDACK=1; do
     /usr/bin/python "$KIT/target_env.py" "$_cp" "$_kv" >/dev/null 2>&1 && _n=$((_n+1))
   done
-  step "knobs: $_n set on carplay pid $_cp (nav gate, safe area, fps/sink/url)"
+  step "knobs: $_n set on carplay pid $_cp (nav gate, safe area, fps/sink/url, ppid)"
 }
 knobs
 
