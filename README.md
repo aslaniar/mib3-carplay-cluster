@@ -19,7 +19,6 @@ Upcoming features:
 | | |
 | --- | --- |
 | **Shim** | Interposes three CarPlay library seams inside the running `carplay` process, advertises a second display (type 111) for the cluster, receives that stream, decrypts it, and hands access units to a socket. |
-| **PPID profile** | Overwrites the head unit's baked Apple "Product Plan ID" strings — plus the default branch's 12-char transmit length instruction — in carplay's own private memory, so the phone picks the vehicle capability profile that runs the Maps cluster canvas at a sustained 30 instead of its base 15. RAM-only (the file never changes), content-verified before any write, reversible with `MIB3_SHIM_PPID=off`. See `docs/development/ppid-profile.md`. |
 | **Sender** | Re-muxes each access unit into MPEG-TS and paces it onto the cluster's RTP multicast, sending the video through the car's internal Ethernet bus. |
 | **Supervisor** | One resident process/daemon. When the phone starts streaming it takes the cluster's UDP port; when the session ends it hands the port back to the car.  |
 
