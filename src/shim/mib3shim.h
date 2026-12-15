@@ -19,7 +19,7 @@
  * gate itself lives in mib3navtext.c.
  * ---------------------------------------------------------------------- */
 
-int AirPlayInfoArrayAddScreenDisplay(void *displayList,
+int AirPlayInfoArrayAddScreenDisplay(void **displayList,
                                      const void *displayIdentifier,
                                      int features,
                                      int primaryInputDevice,

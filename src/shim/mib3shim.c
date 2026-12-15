@@ -430,12 +430,12 @@ static signedWord dictionary_read_integer(coreFoundationDictionary dictionary,
 {
     int mustRelease = 0;
     coreFoundationString key = acquire_key(keyText, &mustRelease);
-    /* ONE lookup, not two. The head unit's getter takes the default and returns
-     * it when the key is absent; the older code looked the key up separately
-     * first and passed a hardcoded 0, so the caller's default never reached it. */
-    signedWord value = (dictionary && key)
-        ? dictionary_get_integer(dictionary, key, defaultValue)
-        : defaultValue;
+    /* CFDictionaryGetInt64's third argument is an error-output pointer, not a
+     * default value. Check presence first and pass NULL so a miss never writes
+     * through a bogus pointer. */
+    signedWord value = defaultValue;
+    if (dictionary && key && dictionary_get && dictionary_get(dictionary, key))
+        value = dictionary_get_integer(dictionary, key, 0);
 
     release_borrowed_key(key, mustRelease);
     return value;
@@ -876,9 +876,9 @@ static char cluster_scene_address[160];
 static int cluster_was_advertised = 0;
 
 
-static int display_list_already_has_cluster(void *displayList)
+static int display_list_already_has_cluster(void **displayList)
 {
-    coreFoundationArray list = (coreFoundationArray)displayList;
+    coreFoundationArray list = displayList ? *(coreFoundationArray *)displayList : 0;
     long entryCount;
     long entryIndex;
     int wantedType = (int)read_number_setting("MIB3_SHIM_TYPE", 111);
@@ -895,9 +895,9 @@ static int display_list_already_has_cluster(void *displayList)
     return 0;
 }
 
-static void add_cluster_display_fields(void *displayList, int pixelWidth, int pixelHeight)
+static void add_cluster_display_fields(void **displayList, int pixelWidth, int pixelHeight)
 {
-    coreFoundationArray list = (coreFoundationArray)displayList;
+    coreFoundationArray list = displayList ? *(coreFoundationArray *)displayList : 0;
     long entryCount;
     mutableCoreFoundationDictionary clusterEntry;
 
@@ -968,7 +968,7 @@ static void add_cluster_display_fields(void *displayList, int pixelWidth, int pi
     }
 }
 
-int AirPlayInfoArrayAddScreenDisplay(void *displayList,
+int AirPlayInfoArrayAddScreenDisplay(void **displayList,
                                      const void *displayIdentifier,
                                      int features,
                                      int primaryInputDevice,
