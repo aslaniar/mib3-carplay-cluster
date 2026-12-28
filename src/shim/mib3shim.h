@@ -12,8 +12,8 @@
 #ifndef INSTRUMENT_CLUSTER_SHIM_H
 #define INSTRUMENT_CLUSTER_SHIM_H
 
-/* ---- the six symbols the injector patches -------------------------------
- * Three Apple / LG seams, exported with C linkage and matched by name, plus the
+/* ---- the seven symbols the injector patches ------------------------------
+ * Four Apple / LG seams, exported with C linkage and matched by name, plus the
  * three libc call slots. The slots are repointed at mib3_nt_* rather than at
  * connect / send / close, so RTLD_DEFAULT can never find them and recurse; the
  * gate itself lives in mib3navtext.c.
@@ -36,8 +36,11 @@ int AirPlayReceiverSessionSetup(void *session,
                                 void **responseDictionaryOut,
                                 int fourthArgument);
 
+void AirPlayReceiverSessionSetDelegate(void *session, void *delegateTable);
+
 extern void *dlsym(void *libraryHandle, const char *symbolName);
 extern char *getenv(const char *variableName);
+extern unsigned long strlen(const char *text);
 extern int open(const char *path, int flags, ...);
 extern long write(int filedescriptor, const void *buffer, unsigned long byteCount);
 extern long read(int filedescriptor, void *buffer, unsigned long byteCount);
@@ -62,6 +65,10 @@ extern int getsockopt(int filedescriptor, int level, int option,
                       void *valueOut, unsigned int *valueLengthInOut);
 extern int getsockname(int filedescriptor, void *addressOut, unsigned int *addressLengthInOut);
 extern long send(int filedescriptor, const void *buffer, unsigned long byteCount, int flags);
+extern long sendto(int filedescriptor, const void *buffer, unsigned long byteCount,
+                   int flags, const void *address, unsigned int addressLength);
+extern long recvfrom(int filedescriptor, void *buffer, unsigned long byteCount,
+                     int flags, void *addressOut, unsigned int *addressLengthInOut);
 extern int poll(void *pollDescriptorArray, unsigned long count, int timeoutMilliseconds);
 extern int unlink(const char *path);
 extern int setenv(const char *name, const char *value, int overwrite);
@@ -82,6 +89,7 @@ extern int closedir(void *directoryStream);
 #define SOCKET_DOMAIN_UNIX     1
 #define SOCKET_DOMAIN_INET6   10
 #define SOCKET_STREAM          1
+#define SOCKET_DATAGRAM        2
 #define SOCKET_LEVEL_BASE      1
 #define SOCKET_LEVEL_IPV6     41
 #define SOCKET_OPTION_REUSE_ADDRESS  2
@@ -329,6 +337,7 @@ static sendCommandFunction        send_command_to_phone;
 static mprotectFunction           mprotect_memory;
 static void *the_real_add_screen_display;
 static void *the_real_session_setup;
+static void *the_real_session_set_delegate;
 static void *the_real_copy_server_info;
 static char *airplay_library_base;
 

@@ -40,6 +40,8 @@
  *   next | prev        step the view-area index, wrapping
  *   v<N> | view <N>    select view-area index N
  *   a <map|ui> <mode> <setting>   appearance update
+ *   u <url> | url <url>           set MIB3_SHIM_URL live and re-send showUI
+ *   showui [<url>]                re-send showUI for the current (or given) url
  *
  * Anything unrecognised is logged and ignored.
  * ---------------------------------------------------------------------- */

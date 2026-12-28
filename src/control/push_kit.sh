@@ -19,6 +19,8 @@
 #                      reboot
 #   pathb_daemon.sh    the resident supervisor (takes and returns the cluster)
 #   pathbctl           the read-only operator CLI for it
+#   pathb_events.py    the event bridge: the shim's session-edge datagrams,
+#                      relayed one line each to the file the supervisor reads
 #   deliver_ctl.sh     the RSI handover the supervisor drives (park / hand back)
 #   pathb/msport.py    reads multi-screen-server's current cluster source port
 #   mib3clusterstream  the sender: the phone's H.264 straight onto the cluster
@@ -44,8 +46,8 @@ md5of() { if command -v md5sum >/dev/null 2>&1; then md5sum "$1" | awk '{print $
 # appear on guidance start; 8 records dropped, none leaked, no frames lost),
 # the PPID half is desk-proven (tests/run_ppid.sh) and awaits its first car
 # run.  The pre-gate build dc723befb0cd4c636ca2aa2a8f2c3743 is the fallback.
-SHIM_WANT=c9355f5436d18d189e25013bdffc2ca2
-SENDER_WANT=a9ab16d0bb8f29ed0ceda3f3ad69472d
+SHIM_WANT=2e0f37674338ee5ad2d1b1906b65cab0
+SENDER_WANT=2e8e9f98e460bcd77e8d135dc8bc5829
 WHEEL_WANT=e689515fc20a701f0e84d62d9dcd6251
 
 checkpin() { # checkpin <path> <want>
@@ -62,7 +64,8 @@ checkpin bin/mib3wheel               "$WHEEL_WANT"
 
 FILES="bin/mib3shim.so \
   src/inject/inject.py src/inject/inject_shim.py src/inject/target_env.py src/inject/run_inject.sh \
-  src/control/pathb_daemon.sh src/control/pathbctl src/control/deliver_ctl.sh \
+  src/control/pathb_daemon.sh src/control/pathbctl src/control/pathb_events.py \
+  src/control/deliver_ctl.sh \
   src/control/wheel_zoom.sh src/control/pathb/msport.py \
   bin/mib3clusterstream bin/mib3wheel"
 

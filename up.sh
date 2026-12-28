@@ -14,7 +14,8 @@
 #   1. stages the kit from THIS directory into /tmp/kit, checking every file
 #   2. verifies the pinned builds (md5) -- an unidentified binary is refused
 #   3. injects the shim into the LIVE carplay (ptrace + GOT patch, no restart)
-#   4. starts the supervisor, which takes the cluster when the phone streams
+#   4. starts the supervisor, which takes the cluster when a CarPlay session
+#      starts (the shim reports the session's own edges)
 #
 # Safe to run repeatedly.  It never restarts carplay, never reboots, and writes
 # nothing outside /tmp and /dev/shm.  If a pin does not match it stops that step
@@ -30,7 +31,7 @@ set -u
 # The shim is the build with the cluster nav-text gate (the address and
 # arrival-time bands), the tuned safe area, and the PPID profile patch
 # (mib3ppid.c -- the Maps cluster canvas at a sustained 30).
-SHIM_PIN=c9355f5436d18d189e25013bdffc2ca2
+SHIM_PIN=2e0f37674338ee5ad2d1b1906b65cab0
 SENDER_PIN=2e8e9f98e460bcd77e8d135dc8bc5829
 WHEEL_PIN=e689515fc20a701f0e84d62d9dcd6251
 
@@ -58,6 +59,7 @@ bin/mib3clusterstream:mib3clusterstream
 bin/mib3wheel:mib3wheel
 src/control/pathb_daemon.sh:pathb_daemon.sh
 src/control/pathbctl:pathbctl
+src/control/pathb_events.py:pathb_events.py
 src/control/deliver_ctl.sh:deliver_ctl.sh
 src/control/wheel_zoom.sh:wheel_zoom.sh
 src/control/pathb/msport.py:msport.py
@@ -138,14 +140,15 @@ knobs() {
              MIB3_SHIM_NAVTEXT=filter \
              MIB3_SHIM_PPID=on \
              MIB3_SHIM_VIEWAREAS=1 \
-             MIB3_SHIM_VA_COUNT=4 \
+             MIB3_SHIM_VA_COUNT=5 \
              MIB3_SHIM_VA_VISIBLE=0 \
              MIB3_SHIM_VA_NOOUTSIDE=1 \
              MIB3_SHIM_VA_INITIAL=2 \
              "MIB3_SHIM_VA0=0,0,1280,480,0,0,1280,480" \
-             "MIB3_SHIM_VA1=0,0,1280,480,0,0,1280,440" \
+             "MIB3_SHIM_VA1=0,0,1280,480,439,50,397,375" \
              "MIB3_SHIM_VA2=0,0,1280,480,0,10,1280,400" \
              "MIB3_SHIM_VA3=0,0,1280,480,0,0,1280,360" \
+             "MIB3_SHIM_VA4=0,0,1280,480,0,0,1280,440" \
              "MIB3_SHIM_URL=maps:/car/instrumentcluster/map?showETA=no&maneuverLayout=topAligned&showSpeedLimit=no" \
              MIB3_SHIM_CMDACK=1; do
     /usr/bin/python "$KIT/target_env.py" "$_cp" "$_kv" >/dev/null 2>&1 && _n=$((_n+1))

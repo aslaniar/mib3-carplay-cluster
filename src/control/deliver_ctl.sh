@@ -29,9 +29,33 @@
 #   sh deliver_ctl.sh restore           # put the car's nav back               (idempotent)
 #   sh deliver_ctl.sh handover ...      # the event-gated path (see the HANDOVER block)
 #   sh deliver_ctl.sh watch [secs]      # live table while you start a route
-#   sh deliver_ctl.sh oracle start      # start the MS-S live-log capture (the ORACLE)
+#   sh deliver_ctl.sh portstate         # read-only: who owns udp/$SPORT right now
+#   sh deliver_ctl.sh oracle start      # start the MS-S live-log capture (DIAGNOSTICS)
 #   sh deliver_ctl.sh oracle stop|tail  # stop it / show the last decisions
 # (start_mss_log.sh is a thin wrapper for the same thing, for the day-of card.)
+#
+# THE GATE CONTRACT (2026-12-17, LANE_ORACLELESS_GATES -- do not re-derive):
+#   NO gate decides pass/fail from a LOG any more.  The observables, in order:
+#     1. THE KERNEL: a live MS-S TransportStream is a UDP socket bound to
+#        $SPORT (42989, decompiled TransportStream ctor: socket, SO_REUSEPORT,
+#        SO_PRIORITY, bind(streamParameters source port); ~TransportStream
+#        close()s it).  /proc/net/udp{,6} says who holds it: uid 961
+#        (sint_sec_display) = MS-S, the sender pidfile's fd = ours, nobody =
+#        free.  park waits for MS-S's socket to CLOSE; back waits for MS-S to
+#        own it AGAIN -- discriminating the NEW socket by its inode, because
+#        "mss" alone cannot tell the nav's old stream from a rebuilt one.
+#     2. THE RSI: element list read-backs are the truth about what can stream.
+#     3. MS-S's fd count (~6 parked / ~11 streaming) confirms an ENCODER --
+#        advisory in `back`, required in arm/switch when the view exists.
+#     4. THE ORACLE (the trace-daemon log stream on :54321 -- it was never an
+#        MS-S interface; MS-S has no runtime API at all) is DIAGNOSTICS ONLY:
+#        it names a failure early ("Failed to create transportStream",
+#        "startShareInternal status =", "Specified surface ... does not exist")
+#        and its absence costs nothing but the names.  Success NEVER reads it.
+#   Why the change was forced: on the 2026-12-17 drive the log reached 478 MB,
+#   every `wc -c` mark cost ~5 s, curl's --max-time 3600 killed the capture
+#   mid-handover (a 61 s rescue), and park+back ate 11-12 s per switch while
+#   the kernel could have answered in ~0.1 s.
 #
 # SAFETY: on every mutating step a one-line breadcrumb (write + sync) lands on the
 #   STICK at <stick>/PART1/deliver.bc -- a fault here can reset the unit and wipe
@@ -45,12 +69,24 @@ set -u
 RSI="${MIB3_DLV_RSI:-127.0.0.1}"
 DMP="${MIB3_DLV_DMP:-49600}"      # displaymanagement
 MRP="${MIB3_DLV_MRP:-49500}"      # maprenderer
-LOGPORT="${MIB3_DLV_LOGPORT:-54321}"  # MS-S live log (the oracle)
+LOGPORT="${MIB3_DLV_LOGPORT:-54321}"  # trace-daemon merged log (DIAGNOSTICS only)
 SPNAME=navi-kombi-streamparameters
 NAVNAME=navi-kombi-renderingsurface
 OURNAME=test
 OURID=3000
 NAVID=33          # the car nav engine's own ivi surface (name navi-kombi-renderingsurface)
+
+# --- THE KERNEL PORT VIEW (the primary gate since 2026-12-17) ----------------
+# A live MS-S TransportStream == a UDP socket bound to $SPORT.  All three paths
+# are overridable so the desk bench can point them at a MOCKED /proc (macOS has
+# none), exactly like MIB3_DLV_RSI points the RSI at a mock.
+SPORT="${MIB3_DLV_SPORT:-42989}"            # MS-S's cluster UDP SOURCE port
+UDP6F="${MIB3_DLV_UDP6:-/proc/net/udp6}"   # kernel UDP tables (mock on the desk)
+UDPF="${MIB3_DLV_UDP:-/proc/net/udp}"
+MSSUID="${MIB3_DLV_MSS_UID:-961}"           # sint_sec_display, multi-display.service
+SENDPIDF="${MIB3_DLV_SENDER_PIDF:-/dev/shm/pathb_sender.pid}"  # our sender (uid 0)
+OURSUID="${MIB3_DLV_OURS_UID:-}"            # bench convenience: uid -> ours
+FDSMIN="${MIB3_DLV_FDS_MIN:-10}"            # MS-S fd count >= this = streaming
 
 stick_path() {
   [ -n "${MIB3_DLV_STICK:-}" ] && { printf '%s' "$MIB3_DLV_STICK"; return 0; }
@@ -61,10 +97,16 @@ stick_path() {
 }
 if STICK="$(stick_path)"; then
   mkdir -p "$STICK" 2>/dev/null
-  BCF="$STICK/deliver.bc"; MSSLOG="$STICK/mss.log"; SAVE="$STICK/deliver_nav.json"; LOCK="$STICK/deliver.lock"; OPID="$STICK/oracle.pid"
+  BCF="$STICK/deliver.bc"; SAVE="$STICK/deliver_nav.json"; LOCK="$STICK/deliver.lock"; OPID="$STICK/oracle.pid"
 else
-  BCF="${MIB3_DLV_RAM:-/dev/shm}/deliver.bc"; MSSLOG="${MIB3_DLV_RAM:-/dev/shm}/mss.log"; SAVE="${MIB3_DLV_RAM:-/dev/shm}/deliver_nav.json"; LOCK="${MIB3_DLV_RAM:-/dev/shm}/deliver.lock"; OPID="${MIB3_DLV_RAM:-/dev/shm}/oracle.pid"
+  BCF="${MIB3_DLV_RAM:-/dev/shm}/deliver.bc"; SAVE="${MIB3_DLV_RAM:-/dev/shm}/deliver_nav.json"; LOCK="${MIB3_DLV_RAM:-/dev/shm}/deliver.lock"; OPID="${MIB3_DLV_RAM:-/dev/shm}/oracle.pid"
 fi
+# THE ORACLE LOG IS ALWAYS TMPFS (2026-12-17): it grows ~8 MB/min and reached
+# 478 MB on the drive -- on the stick that is flash wear plus a sync on every
+# breadcrumb; the daemon's MIB3_DLV_STICK=/dev/shm used to arrange it by
+# accident, but a manual run without that override must not regress to the
+# stick.  Breadcrumbs (BCF) stay on the stick: they are one line per step.
+MSSLOG="${MIB3_DLV_RAM:-/dev/shm}/mss.log"
 # the oracle's own liveness record (size + timestamp of the previous invocation);
 # see oracle_ensure.  Kept next to the pid so a rotation/restart resets both.
 OSTATE="$OPID.state"
@@ -245,17 +287,77 @@ acquire() {
 }
 release() { [ -n "${LOCK:-}" ] && [ -f "$LOCK/pid" ] && [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$LOCK" 2>/dev/null; }
 
-# --- oracle lookups are bounded ------------------------------------------------
-# The oracle log grows ~8 MB/min and is never rotated, so a FULL grep costs seconds
-# (`status` measured 17.3 s; ~3.9 s of the switch was one such grep inside
-# do_verify).  Every lookup here only wants RECENT history:
-# MIB3_DLV_ORACLE_TAIL bytes (default 2 MB) is minutes of it.
+# --- oracle lookups are bounded (DIAGNOSTICS) -----------------------------------
+# The capture grows ~8 MB/min, so a FULL grep costs seconds (`status` measured
+# 17.3 s once).  Every lookup here only wants RECENT history:
+# MIB3_DLV_ORACLE_TAIL bytes (default 2 MB) is minutes of it.  Nothing on a
+# pass/fail path calls these any more -- they serve oracle_tail and status.
 otail() { tail -c "${MIB3_DLV_ORACLE_TAIL:-2000000}" "$MSSLOG" 2>/dev/null; }
-ogrep() { otail | grep -aq "$1" 2>/dev/null; }
 
 # --- tiny RSI helpers ----------------------------------------------------------
 have() { command -v "$1" >/dev/null 2>&1; }
 pids_of() { if have pidof; then pidof "$1" 2>/dev/null; elif have pgrep; then pgrep -x "$1" 2>/dev/null; fi; }
+
+# --- THE KERNEL PORT VIEW ------------------------------------------------------
+# /proc/net/udp{,6} line: sl local_address rem_address st tx:rx tr tm->when
+#   retrnsmt uid timeout inode ref pointer drops -- local port is hex ($8=uid,
+#   $10=inode).  MS-S (uid $MSSUID) binds $SPORT while any TransportStream is
+#   alive and close()s it on destroy; our sender (root, pidfile) holds it while
+#   Path B is live.  port_probe classifies the CURRENT holder:
+#     free  no socket on the port               -- a bind can happen
+#     mss   MS-S (uid, or an inode MS-S owns)   -- a TransportStream is alive
+#     ours  the sender pidfile's inode (or OURS_UID) -- Path B owns the cluster
+#     held  somebody else (unidentified)        -- not bindable, not MS-S
+#   and reports the socket's INODE, because "mss" alone cannot tell the nav's
+#   old stream from a freshly built one: every TransportStream is a NEW socket,
+#   so the gates discriminate on inode change.
+port_view() { [ -r "$UDP6F" ] || [ -r "$UDPF" ]; }
+pid_holds_inode() {   # pid_holds_inode <pid> <inode> -> 0 when pid owns socket:[inode]
+  [ -n "${2:-}" ] || return 1
+  [ -d "/proc/$1/fd" ] || return 1
+  ls -l "/proc/$1/fd" 2>/dev/null | grep -q "socket:\[$2\]"
+}
+port_probe() {   # sets PP_CLS PP_INO PP_UID PP_SRC; always returns 0
+  PP_CLS=free; PP_INO=""; PP_UID=""; PP_SRC=""
+  _hex="$(printf '%04X' "$SPORT" 2>/dev/null)"
+  case "$_hex" in ''|*[!0-9A-Fa-f]*) return 0 ;; esac
+  _hit=""
+  for _f in "$UDP6F" "$UDPF"; do
+    [ -r "$_f" ] || continue
+    _hit="$(awk -v want=":$_hex" 'NR>1 { n=split($2,a,":"); if (":" a[n]==want) { printf "%s %s\n", $8, $10; exit } }' "$_f" 2>/dev/null)"
+    if [ -n "$_hit" ]; then
+      [ "$_f" = "$UDP6F" ] && PP_SRC=v6 || PP_SRC=v4
+      break
+    fi
+  done
+  [ -n "$_hit" ] || return 0
+  PP_UID="${_hit%% *}"; PP_INO="${_hit#* }"
+  case "$PP_UID" in ''|*[!0-9]*) PP_UID="" ;; esac
+  case "$PP_INO" in ''|*[!0-9]*) PP_INO="" ;; esac
+  if [ -n "$PP_UID" ] && [ "$PP_UID" = "$MSSUID" ]; then PP_CLS=mss; return 0; fi
+  # uid is primary; the fd scan catches a train where MS-S runs as another uid
+  if [ -n "$PP_INO" ]; then
+    for _mp in $(pids_of multi-screen-server); do
+      if pid_holds_inode "$_mp" "$PP_INO"; then PP_CLS=mss; return 0; fi
+    done
+    _sp="$(cat "$SENDPIDF" 2>/dev/null)"
+    case "${_sp:-}" in
+      ''|*[!0-9]*) ;;
+      *) if pid_holds_inode "$_sp" "$PP_INO"; then PP_CLS=ours; return 0; fi ;;
+    esac
+  fi
+  if [ -n "$OURSUID" ] && [ -n "$PP_UID" ] && [ "$PP_UID" = "$OURSUID" ]; then PP_CLS=ours; return 0; fi
+  PP_CLS=held
+  return 0
+}
+port_state() { port_probe; printf '%s' "$PP_CLS"; }
+# port_is_new <pre-ino>: does the kernel show an MS-S socket on the port that
+# is NOT the one this step started with?  (no pre-socket -> any mss is new)
+port_is_new() {
+  [ "$PP_CLS" = "mss" ] || return 1
+  [ -z "${1:-}" ] && return 0
+  [ "$PP_INO" != "${1:-}" ]
+}
 # h <method> <url> [body] -- ONE RSI request.
 # It records how long the request took and what curl returned.  Every request
 # carries `--max-time 8`, so an expiry (curl rc 28) was indistinguishable from a
@@ -282,30 +384,52 @@ disps(){ curl -sS --max-time 8 "http://$RSI:$DMP/displaymanagement/displays"; }
 sps()  { curl -sS --max-time 8 "http://$RSI:$DMP/displaymanagement/streamParameters"; }
 valid_uri() { case "$1" in /displaymanagement/renderingSurfaces/*|/displaymanagement/streamParameters/*|/displaymanagement/displays/*) return 0;; *) return 1;; esac; }
 
-# The oracle is MS-S's own live log (port 54321) -- the ONLY way to read the share
-# decision without eyes on the dash. Started by apply/restore, or earlier via
-# `oracle start` / start_mss_log.sh.  IDEMPOTENT and APPEND-only: pre-starting is
-# safe and `apply` no longer truncates it.
+# THE ORACLE (DIAGNOSTICS ONLY).  Port 54321 is the trace-daemon's merged
+# system-log stream -- it is NOT an MS-S interface; MS-S has no runtime
+# CLI/IPC/status API at all (only startup args, see
+# corpus/multi-screen-server).  The capture is worth keeping because a live
+# log names each failure the moment MS-S logs it, and `oracle_tail` prints the
+# last decisions for the operator -- but NO GATE READS IT TO DECIDE (see THE
+# GATE CONTRACT at the top).
 #
-# HYGIENE: the capture is ONE `curl -sN --max-time 3600` writing to tmpfs at
-# ~8 MB/min, and it is the eyes of every gate.  Two things that are NOT proof used
-# to be trusted: "the file is non-empty" and "the pid is alive".
-#   * curl dies (MS-S restart, socket reset, the 3600 s cap, OOM) -> the file stays
-#     non-empty and every later gate waits out its budget, reporting a switch
-#     failure that never happened;
-#   * the pid is RECYCLED -> `oracle_off` kills an innocent process while the real
-#     capture keeps growing the file.
-# So: the pid must match OUR curl's cmdline; liveness is GROWTH (measured against the
-# size/time the previous invocation recorded, so the check is free on the hot path);
-# and the file rotates at a size cap so an all-day drive cannot fill tmpfs.
+# HYGIENE (all paid for on the 2026-12-17 drive): the capture is ONE
+# `curl -sN` writing to tmpfs at ~8 MB/min.  Three things that are NOT proof
+# used to be trusted, and one thing that was never maintained:
+#   * curl dies (trace-daemon restart, socket reset, a --max-time cap, OOM)
+#     -> the file stays non-empty and the old gates waited out their budgets
+#     reporting failures that never happened (observed: pid 4430 died at
+#     22:31:04 mid-hand-over -> "no share_surface_id = 33" -> a 61 s rescue);
+#   * the pid is RECYCLED -> `oracle_off` would kill an innocent process;
+#   * the log reached 478 MB because rotation ran ONLY when the capture was
+#     dead -- never while it was alive and growing;
+#   * every mark was a `wc -c` over that whole file (O(size), ~5 s at 478 MB),
+#     which is what made park cost 5-6 s while the kernel view costs ~10 ms.
+# So: the pid must match OUR curl's cmdline; liveness is GROWTH (measured
+# against the previous invocation's record); the mark is stat(1) (O(1));
+# rotation runs whenever the file is over the cap, ALIVE OR NOT -- around a
+# live capture that means kill + rotate + restart, because curl's append fd
+# follows the unlinked inode and a bare rename would strand the capture.
 ORACLE_KEEP="${MIB3_DLV_ORACLE_KEEP:-4194304}"     # bytes kept when rotating (minutes of log)
 ORACLE_MAX="${MIB3_DLV_ORACLE_MAX:-67108864}"      # rotate above this (64 MB ~ 8 min at 8 MB/min)
 ORACLE_STALE_MS="${MIB3_DLV_ORACLE_STALE_MS:-8000}" # no growth for this long = dead capture
+ORACLE_MAXTIME="${MIB3_DLV_ORACLE_MAXTIME:-86400}" # curl --max-time: a DAY, not the 3600 s
+                                                   # that killed the capture mid-hand-over
 
 cmdline_of() {   # /proc on the unit, ps on the desk (macOS has no /proc)
   if [ -r "/proc/$1/cmdline" ]; then tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null
   else ps -o command= -p "$1" 2>/dev/null; fi
 }
+# A MARK IS A BYTE OFFSET, read O(1).  It used to be `wc -c` over the whole
+# file: O(size), ~5 s once the log reached 478 MB (2026-12-17), and every gate
+# poll paid it.  stat(1) reports the size without reading; wc stays only as
+# the fallback (macOS stat is BSD: -f %z, not -c %s -- hence the probe order).
+filesize() {
+  _z="$(stat -c %s "$1" 2>/dev/null)"
+  case "$_z" in ''|*[!0-9]*) _z="$(stat -f %z "$1" 2>/dev/null)" ;; esac
+  case "$_z" in ''|*[!0-9]*) _z="$(wc -c <"$1" 2>/dev/null | tr -d ' ')" ;; esac
+  printf '%s' "${_z:-0}"
+}
+oracle_mark() { if [ -f "$MSSLOG" ]; then filesize "$MSSLOG"; else echo 0; fi }
 oracle_pid() {
   [ -f "$OPID" ] || return 1
   _p="$(cat "$OPID" 2>/dev/null)"
@@ -318,12 +442,11 @@ oracle_pid() {
   return 1
 }
 # rotate at the cap.  ATOMIC: the kept tail is written to a sibling and renamed over
-# the log, so a reader (oracle_since / otail) sees the old file or the new one, never
-# a half-written one.  It runs ONLY from oracle_on, i.e. before the invocation has
-# taken a byte mark, and only one deliver_ctl runs at a time (the lock), so no gate
-# can be mid-flight.  A mark taken BEFORE a rotation is larger than the new size, and
-# oracle_since treats that as "rotated: start over" (reads from 0) -- correct, since
-# the retained tail is new history, not a stale hit.
+# the log, so a reader (oracle_diag / otail) sees the old file or the new one, never
+# a half-written one.  A rotation only makes sense around a RESTART: curl keeps
+# appending to the renamed-away inode (it holds the fd), so a bare rotate under a
+# live capture strands it -- every caller restarts the capture right after.
+# Callers: oracle_on (dead), oracle_ensure (dead, or alive-but-over-cap).
 oracle_rotate() {
   _sz="$(oracle_mark)"
   [ "${_sz:-0}" -ge "$ORACLE_MAX" ] || return 0
@@ -336,9 +459,10 @@ oracle_rotate() {
 oracle_start() {
   mkdir -p "$(dirname "$MSSLOG")" 2>/dev/null
   _s0="$(oracle_mark)"
-  # curl writes the file itself, so $! is the curl pid (killable) and the harness'
-  # pkill pattern ("curl -sN --max-time 3600 http://127.0.0.1:$LOGPORT") still matches.
-  nohup curl -sN --max-time 3600 "http://$RSI:$LOGPORT/" >> "$MSSLOG" 2>/dev/null &
+  # curl writes the file itself, so $! is the curl pid (killable).  The cap is a
+  # DAY, not 3600 s: on 2026-12-17 the hour cap killed the capture mid-handover
+  # and the gates starved; oracle_ensure is the auto-restart if it dies anyway.
+  nohup curl -sN --max-time "$ORACLE_MAXTIME" "http://$RSI:$LOGPORT/" >> "$MSSLOG" 2>/dev/null &
   echo $! > "$OPID" 2>/dev/null
   # readiness is an EVENT (a line ARRIVING), not a fixed 2 s sleep -- and it is
   # growth, not size: after a rotation the file is non-empty before curl starts.
@@ -347,19 +471,21 @@ oracle_start() {
     [ "$(oracle_mark)" -gt "${_s0:-0}" ] && break
     nap 0.1; _i=$((_i+1))
   done
-  if [ "$(oracle_mark)" -gt "${_s0:-0}" ]; then say "oracle live (pid $(cat "$OPID" 2>/dev/null)) -> $MSSLOG"
+  if [ "$(oracle_mark)" -gt "${_s0:-0}" ]; then say "oracle live (pid $(cat "$OPID" 2>/dev/null)) -> $MSSLOG (diagnostics)"
   else say "WARN: oracle produced nothing yet (port $LOGPORT closed?)"; fi
   return 0
 }
 oracle_on() {
   P="$(oracle_pid)"
-  if [ -n "$P" ]; then say "oracle already live (pid $P) -> $MSSLOG"; return 0; fi
+  if [ -n "$P" ]; then say "oracle already live (pid $P) -> $MSSLOG (diagnostics)"; return 0; fi
   oracle_rotate
   oracle_start
   return 0
 }
-# oracle_ensure -- the start-of-run check: restart a capture that is dead, and
-# detect a capture that is alive but NOT DELIVERING (growth, not size).
+# oracle_ensure -- the start-of-run check: restart a capture that is dead, keep
+# one that is delivering, and ROTATE one that is alive and over the cap (the
+# 2026-12-17 bug: rotation ran only on the dead path, so a healthy capture grew
+# to 478 MB and every mark paid for it).
 oracle_ensure() {
   if ! P="$(oracle_pid)"; then
     _old="$(cat "$OPID" 2>/dev/null)"
@@ -370,6 +496,13 @@ oracle_ensure() {
     return 0
   fi
   _sz="$(oracle_mark)"
+  if [ "$_sz" -ge "$ORACLE_MAX" ]; then
+    say "oracle: ${_sz} B is over the cap while live -- restarting the capture around a rotation"
+    oracle_off
+    oracle_rotate
+    oracle_start
+    return 0
+  fi
   _psz=""; _pt=""
   if [ -f "$OSTATE" ]; then
     read -r _psz _pt < "$OSTATE" 2>/dev/null || { _psz=""; _pt=""; }
@@ -399,7 +532,21 @@ oracle_tail() {
     | sed 's/^.*\]//' | grep -avE "avg time" | tail -n 24
   echo "--- (end) ---"
 }
-msf_fds() { ls -l /proc/"$(pids_of multi-screen-server)"/fd 2>/dev/null | grep -cE 'video|ion|dri'; }
+# MS-S's fd count: ~6 parked, ~11 streaming (the encoder owns video/ion/dri
+# fds).  MIB3_DLV_FDS_CMD is the DESK SEAM: the mock RSI answers with the
+# count its state implies, because the bench's fake multi-screen-server
+# process owns no /proc/<pid>/fd worth reading.
+msf_fds() {
+  if [ -n "${MIB3_DLV_FDS_CMD:-}" ]; then sh -c "$MIB3_DLV_FDS_CMD" 2>/dev/null; return 0; fi
+  ls -l /proc/"$(pids_of multi-screen-server)"/fd 2>/dev/null | grep -cE 'video|ion|dri'
+}
+# is the fd view USABLE at all?  (no /proc and no seam -> the count is "0"
+# because the ls failed, which must read as "unknown", not "parked")
+fds_view() {
+  [ -n "${MIB3_DLV_FDS_CMD:-}" ] && return 0
+  _mp="$(pids_of multi-screen-server)"
+  [ -n "$_mp" ] && [ -d "/proc/$_mp/fd" ]
+}
 
 presenter_ok() {
   P="$(pids_of mib3egl2)"; [ -n "$P" ] || P="$(pids_of mib3egl)"
@@ -434,8 +581,15 @@ status() {
   echo "  our element      : $(uri_of "$R" $OURNAME)  (internalIdentifier $(id_of "$R" $OURNAME))"
   echo "== presenter / helper =="; presenter_ok || true
   echo "== our ivi surface buffer (want original size 1280x480) =="; surface_has_buffer || echo "  (LayerManagerControl unavailable -- check the ILM scene another way)"
-  echo "== MS-S encoder fds (want 11 when streaming, 6 parked) =="; echo "  fds=${_fds:=$(msf_fds)}"
-  echo "== last MS-S decision =="; grep -aE "STREAMING|surfaceId: [0-9]+|startShare \[id" "$MSSLOG" 2>/dev/null | sed 's/^.*\[//' | tail -n2
+  echo "== cluster port (kernel: who owns MS-S's source port) =="
+  if port_view; then
+    port_probe
+    echo "  udp/$SPORT : $PP_CLS${PP_INO:+ inode=$PP_INO}${PP_UID:+ uid=$PP_UID}${PP_SRC:+ src=$PP_SRC}   (free=bindable, mss=MS-S, ours=our sender)"
+  else
+    echo "  udp/$SPORT : (no /proc port view)"
+  fi
+  echo "== MS-S encoder fds (want 11 when streaming, 6 parked) =="; echo "  fds=$(msf_fds)$( fds_view || printf ' (no fd view)')"
+  echo "== last MS-S decision (diagnostics) =="; grep -aE "STREAMING|surfaceId: [0-9]+|startShare \[id" "$MSSLOG" 2>/dev/null | sed 's/^.*\[//' | tail -n2
 }
 
 do_apply() {
@@ -514,9 +668,17 @@ do_verify() {
   _ok=1
   R="$(uris)"; GOT="$(id_of "$R" $OURNAME)"; [ "$GOT" = "$OURID" ] || { say "VERIFY FAIL: our element id='$GOT' (want $OURID)"; _ok=0; }
   [ -n "$(pids_of multi-screen-server)" ] || { say "VERIFY FAIL: multi-screen-server not running"; _ok=0; }
-  ogrep "startShare \[id = $OURID\]" && say "VERIFY OK: MS-S did startShare [id = $OURID]" || say "VERIFY ?: no 'startShare [id = $OURID]' in the oracle yet"
-  _f="$(msf_fds)"; [ "${_f:-0}" -ge 10 ] && say "VERIFY OK: MS-S fds=$_f (streaming)" || say "VERIFY ?: MS-S fds=$_f (6=parked, 11=streaming)"
-  [ "$_ok" = "1" ] && say "verify: PASS (element owned)" || say "verify: FAIL"
+  # the kernel view (Path A expects MS-S streaming OUR element, so MS-S owns
+  # the port; Path B holders see 'ours' and that is also correct -- the verb
+  # runs only from the Path A flows)
+  port_probe
+  [ "$PP_CLS" = "mss" ] && say "VERIFY OK: MS-S owns udp/$SPORT (inode $PP_INO)" \
+                           || { say "VERIFY FAIL: udp/$SPORT is '$PP_CLS' -- MS-S is not streaming"; _ok=0; }
+  if fds_view; then
+    _f="$(msf_fds)"; [ "${_f:-0}" -ge "$FDSMIN" ] && say "VERIFY OK: MS-S fds=$_f (streaming)" \
+                                                 || say "VERIFY ?: MS-S fds=$_f (6=parked, 11=streaming) -- stream without an encoder?"
+  fi
+  [ "$_ok" = "1" ] && say "verify: PASS (element owned + MS-S streaming)" || { say "verify: FAIL"; oracle_tail; }
   [ "$_ok" = "1" ]
 }
 
@@ -529,47 +691,52 @@ do_verify() {
 # nav's TransportStream holding (ip,port) and our start dies SILENTLY with
 # `Failed to create transportStream` (startShareInternal @0x1175d0).
 #
-# HANDOVER gates on MS-S's OWN decisions (the oracle), one at a time:
+# HANDOVER gates on OBSERVABLES, one at a time -- the kernel first:
 #   check   our presenter owns ivi $OURID with a committed buffer
-#   park    delete the nav element, then WAIT for `STOP STREAMING` (the nav's
-#           TransportStream died -> (ip,port) is free)
-#   attach  register our element, then WAIT for `startShare [id = $OURID]` + `add_listener = 0`
-#   arm     resync (STOP->START), then WAIT for `share_surface_id = $OURID` (encoder built)
+#   park    delete the nav element, then WAIT for MS-S's socket on udp/$SPORT
+#           to CLOSE (the TransportStream was destroyed -> (ip,port) is free)
+#   attach  register our element (RSI read-back), refuse while the nav element
+#           is still present (the re-created-nav trap, caught in the ELEMENT
+#           LIST now -- the RSI is the truth, the log was only its echo), then
+#           WAIT for MS-S to own udp/$SPORT with a NEW inode (a stream for
+#           ours was built: every TransportStream is a fresh socket)
+#   arm     resync (STOP->START), then WAIT for the same new-inode signal plus
+#           the fd count crossing $FDSMIN (the ENCODER is built -- the stream
+#           alone is not pixels: MS-S binds BEFORE it configures the encoder)
 # Stages are idempotent and separately runnable (one step at a time, safety).
+#
+# The trace-daemon capture (the "oracle") is DIAGNOSTICS in every one of them:
+# when it is live, a failure line names the wedge early and oracle_tail prints
+# the last decisions after a failure; when it is absent, no gate waits for it.
 # ============================================================================
 
-oracle_lines() { if [ -f "$MSSLOG" ]; then wc -l < "$MSSLOG" 2>/dev/null | tr -d ' '; else echo 0; fi; }
-# A MARK is a BYTE OFFSET, not a line number: the oracle grows ~8 MB/min, so the old
-# `sed -n 'N,$p'` gate read the whole file every pass -- fine at 1 Hz, unusable at
-# 10 Hz.  tail -c from the mark reads only what is new.
-oracle_mark() { if [ -f "$MSSLOG" ]; then wc -c < "$MSSLOG" 2>/dev/null | tr -d ' '; else echo 0; fi; }
-oracle_since() {  # oracle_since <byte-offset>
+# oracle_since <byte-offset>: the bytes AFTER the offset (rotation-safe).
+oracle_since() {
   _off="${1:-0}"
   _sz="$(oracle_mark)"
   [ "${_sz:-0}" -lt "${_off:-0}" ] && _off=0     # rotated/re-created: start over
   tail -c "+$(( _off + 1 ))" "$MSSLOG" 2>/dev/null
 }
-# wait_oracle_ms <ERE> <budget-ms> [byte-mark]  -> 0 if a NEW line matched.
-# Sub-second polling, millisecond budget, and it reports how long the gate took.
-wait_oracle_ms() {
-  wo_re="$1"; wo_budget="${2:-20000}"; wo_from="${3:-0}"
-  wo_t0="$(now_ms)"
-  while :; do
-    if [ -f "$MSSLOG" ]; then
-      if oracle_since "$wo_from" | grep -aqE "$wo_re"; then
-        LAST_WAIT=$(( $(now_ms) - wo_t0 )); return 0
-      fi
-    fi
-    if [ $(( $(now_ms) - wo_t0 )) -ge "$wo_budget" ]; then
-      LAST_WAIT=$(( $(now_ms) - wo_t0 )); return 1
-    fi
-    nap "$OPOLL"
-  done
+# DIAGNOSTIC SCAN, ROLLING: oracle_diag <ERE> reads only the bytes that arrived
+# since the LAST call (OD_MARK is the caller's step-start mark), so a ~1 Hz
+# cadence costs ~130 KB of tmpfs reads at the capture's 8 MB/min -- where a
+# per-pass `tail -c +mark | grep` re-read everything since the step began and,
+# before the 2026-12-17 rotation fix, up to 478 MB of it.  A rotation (size
+# shrinks below the mark) reads nothing this pass: diagnostics must never fire
+# on the retained tail's STALE lines.  Nothing that decides pass/fail calls
+# this -- it only NAMES a failure early when the capture happens to be live.
+oracle_diag() {
+  [ -f "$MSSLOG" ] || return 1
+  _dz="$(oracle_mark)"
+  [ "$_dz" -gt "${OD_MARK:-0}" ] || return 1
+  if oracle_since "$OD_MARK" | grep -aqE "$1"; then OD_MARK="$_dz"; return 0; fi
+  OD_MARK="$_dz"
+  return 1
 }
-wait_oracle() { wait_oracle_ms "$1" "$(( ${2:-20} * 1000 ))" "${3:-0}"; }
 
-# the last surface id MS-S built an encoder for = what the cluster is (or is not)
-# actually showing.  Empty when the oracle has said nothing yet.
+# the last surface id MS-S built an encoder for -- a one-line DIAGNOSTIC for
+# the operator (`status`/`watch`), never a gate.  Empty when the capture has
+# said nothing yet.
 oracle_last_share() {
   otail | grep -ao "share_surface_id = [0-9]*" 2>/dev/null | tail -n 1 | sed 's/.*= *//'
 }
@@ -588,31 +755,41 @@ handover_check() {
 
 handover_park() {
   R="$(uris)"; NAVU="$(uri_of "$R" $NAVNAME)"
-  _mk="$(oracle_mark)"
   if [ -z "$NAVU" ]; then
     say "nav element already absent (parked)"
     say "HANDOVER PARK: nav was already absent; no stop expected"
     return 0
   fi
+  port_probe; _pre="$PP_CLS"
+  say "park: udp/$SPORT is '$_pre' before the delete"
   bc "handover:park $NAVU"; h DELETE "http://$RSI:$DMP$NAVU" >/dev/null; echo
-  if [ "${NOOR:-0}" = "1" ]; then
-    sleep 3; say "HANDOVER PARK: DEGRADED (no oracle) -- slept 3s instead of waiting for STOP STREAMING"
+  if ! port_view; then
+    sleep 3; say "HANDOVER PARK: DEGRADED (no /proc port view) -- slept 3s instead of watching MS-S's udp/$SPORT socket close"
     return 0
   fi
-  # WAIT for MS-S to say it stopped -- this is the (ip,port) being freed
+  # WAIT for MS-S's own socket to close: the TransportStream's dtor is the
+  # (ip,port) being freed, and the kernel says so directly.  (The log's
+  # `STOP STREAMING` line was only MS-S's echo of this event, and reading it
+  # cost 5-6 s per poll on the 2026-12-17 drive.)
   _park_t="${MIB3_DLV_PARK_T:-8}"
-  if wait_oracle "STOP STREAMING|stopShare \[" "$_park_t" "$_mk"; then
-    say "HANDOVER PARK OK: MS-S logged STOP STREAMING (nav TransportStream destroyed) after ${LAST_WAIT}ms"
-    return 0
-  fi
-  # if the nav was already gone before we started, there is nothing to stop
-  if [ -z "$NAVU" ]; then
-    say "HANDOVER PARK: nav was already absent; no stop expected"
-    return 0
-  fi
-  say "HANDOVER PARK WARN: no STOP STREAMING within ${_park_t}s -- MS-S may not have observed the park"
+  _t0="$(now_ms)"
+  while :; do
+    port_probe
+    case "$PP_CLS" in
+      free)
+        say "HANDOVER PARK OK: MS-S's udp/$SPORT socket closed (${_pre} -> free) after $(( $(now_ms) - _t0 ))ms"
+        return 0 ;;
+      ours)
+        say "HANDOVER PARK OK: MS-S's udp/$SPORT socket is gone (the port is OURS -- unbind before a fresh bind) after $(( $(now_ms) - _t0 ))ms"
+        return 0 ;;
+    esac
+    [ $(( $(now_ms) - _t0 )) -ge $(( _park_t * 1000 )) ] && break
+    nap "$OPOLL"
+  done
+  say "HANDOVER PARK WARN: udp/$SPORT is still '$PP_CLS' after ${_park_t}s -- MS-S has not dropped its stream"
   say "  (this is exactly the state that makes our start fail silently with"
   say "   'Failed to create transportStream'; do NOT attach yet)"
+  [ "${NOOR:-0}" != "1" ] && oracle_tail
   return 1
 }
 
@@ -622,17 +799,29 @@ handover_attach() {
   valid_uri "$DISP" || { say "HANDOVER NO-GO: bad display uri '$DISP'"; return 1; }
   valid_uri "$SP"   || { say "HANDOVER NO-GO: bad sp uri '$SP'"; return 1; }
   _mk="$(oracle_mark)"           # marked BEFORE any POST (h() clobbers _m, not _mk)
+  OD_MARK="$_mk"                 # the diagnostic scanner starts from the same mark
   EXIST="$(id_of "$R" $OURNAME)"
   if [ "$EXIST" = "$OURID" ]; then
     say "our element already registered (internalIdentifier=$OURID)"
-    if ogrep "startShare \[id = $OURID\]"; then
-      say "HANDOVER ATTACH OK: already shared (startShare [id = $OURID] in the oracle)"
+    port_probe
+    if [ "$PP_CLS" = "mss" ] && [ -z "$(uri_of "$(uris)" "$NAVNAME")" ]; then
+      say "HANDOVER ATTACH OK: already attached (MS-S owns udp/$SPORT and the nav element is absent)"
       return 0
     fi
-    # not yet shared (or the oracle restarted): fall through and let resync re-arm it
-    say "HANDOVER ATTACH: element present but no startShare yet -> run: $0 handover arm"
+    # not streaming ours (or the nav element came back): let resync re-arm it
+    say "HANDOVER ATTACH: element present but MS-S is not streaming it (udp/$SPORT '$PP_CLS') -> run: $0 handover arm"
     return 0
   fi
+  # THE RE-CREATED-NAV TRAP, caught in the ELEMENT LIST (RSI truth).  While the
+  # nav element exists its TransportStream keeps (ip,port) and ours can never
+  # start: the old code waited for the log to name this, the list says it now.
+  _navstill="$(uri_of "$(uris)" "$NAVNAME")"
+  if [ -n "$_navstill" ]; then
+    say "HANDOVER ATTACH REFUSED: the nav element is still present -- its stream"
+    say "  keeps (ip,port) and ours can never start.  Park first:  $0 handover park"
+    return 2
+  fi
+  port_probe; _pre="$PP_CLS"; _pre_ino="$PP_INO"
   bc "handover:attach"
   h POST "http://$RSI:$DMP/displaymanagement/renderingSurfaces" \
     "{\"name\":\"$OURNAME\",\"display\":\"$DISP\",\"streamParameters\":\"$SP\",\"topLeftX\":0,\"topLeftY\":0,\"width\":1280,\"height\":480}" >/dev/null; echo
@@ -645,29 +834,45 @@ handover_attach() {
     nap 0.1; _i=$((_i+1))
   done
   [ "$GOT" = "$OURID" ] || { say "HANDOVER NO-GO: element id='$GOT' (want $OURID)"; oracle_tail; return 1; }
-  if [ "${NOOR:-0}" = "1" ]; then
-    sleep 2; say "HANDOVER ATTACH: DEGRADED (no oracle) -- element created; cannot verify startShare"
+  if ! port_view; then
+    sleep 2; say "HANDOVER ATTACH: DEGRADED (no /proc port view) -- element created; cannot watch MS-S take it"
     return 0
   fi
-  if wait_oracle "Failed to create transportStream" 3 "$_mk"; then
-    say "HANDOVER FAIL: 'Failed to create transportStream' -- an (ip,port) stream still exists"
-    oracle_tail; return 2
-  fi
-  if wait_oracle "startShareInternal status = " 3 "$_mk"; then
-    say "HANDOVER FAIL: holder status wedged ('startShareInternal status = N') -- run: $0 handover arm (resync clears it)"
-    oracle_tail; return 2
-  fi
-  wait_oracle "startShare \[id = $OURID\]" 20 "$_mk" \
-    || { say "HANDOVER FAIL: no 'startShare [id = $OURID]' in the oracle"; oracle_tail; return 1; }
-  say "HANDOVER ATTACH OK: MS-S startShare [id = $OURID]"
-  wait_oracle "add_listener = 0" 8 "$_mk" || say "HANDOVER WARN: no 'add_listener = 0' yet"
-  return 0
+  # WAIT for MS-S to build a stream for ours: MS-S owning udp/$SPORT with an
+  # inode this step has not seen.  (MS-S creates the TransportStream BEFORE it
+  # configures the encoder, so the fd count is deliberately NOT required here.)
+  _t0="$(now_ms)"; _deadline=$(( _t0 + ${MIB3_DLV_ATTACH_T:-20} * 1000 )); _pass=0
+  while :; do
+    port_probe
+    if port_is_new "$_pre_ino"; then
+      say "HANDOVER ATTACH OK: MS-S built a stream for ours (udp/$SPORT ${_pre:-?} -> mss, inode $PP_INO) after $(( $(now_ms) - _t0 ))ms"
+      return 0
+    fi
+    # diagnostics at ~1 Hz: name the two silent wedges the moment MS-S logs them
+    if [ "${NOOR:-0}" != "1" ] && [ $(( _pass % 7 )) -eq 6 ] && oracle_live; then
+      if oracle_diag "Failed to create transportStream"; then
+        say "HANDOVER FAIL: 'Failed to create transportStream' -- an (ip,port) stream still exists"
+        oracle_tail; return 2
+      fi
+      if oracle_diag "startShareInternal status = "; then
+        say "HANDOVER FAIL: holder status wedged ('startShareInternal status = N') -- run: $0 handover arm (resync clears it)"
+        oracle_tail; return 2
+      fi
+    fi
+    [ "$(now_ms)" -ge "$_deadline" ] && break
+    nap "$OPOLL"; _pass=$((_pass+1))
+  done
+  say "HANDOVER ATTACH FAIL: MS-S did not take udp/$SPORT within ${MIB3_DLV_ATTACH_T:-20}s (state '$PP_CLS')"
+  oracle_tail
+  return 1
 }
 
 handover_arm() {
   S="$(sps)"; SP="$(uri_of "$S" $SPNAME)"
   valid_uri "$SP" || { say "HANDOVER NO-GO: bad sp uri '$SP'"; return 1; }
   _mk="$(oracle_mark)"
+  OD_MARK="$_mk"
+  port_probe; _pre="$PP_CLS"; _pre_ino="$PP_INO"
   tmark
   bc "handover:arm (resync 0->1)"
   # resync is TIMESTAMP-GATED in updateStreamParametersElement @0x131a30: it fires only
@@ -681,26 +886,41 @@ handover_arm() {
     nap_next_second
   fi
   h POST "http://$RSI:$DMP$SP" '{"resync":true}' >/dev/null; echo
-  if [ "${NOOR:-0}" = "1" ]; then
-    sleep 4; say "HANDOVER ARM: DEGRADED (no oracle) -- resync sent; cannot verify share_surface_id"
+  if ! port_view; then
+    sleep 4; say "HANDOVER ARM: DEGRADED (no /proc port view) -- resync sent; cannot watch the encoder"
     return 0
   fi
-  # ONE budget for the whole gate (it used to be 15 x (1 s + 1 s) = up to 30 s), and
-  # both lines are looked for on every pass instead of alternating.
-  _deadline=$(( $(now_ms) + ${MIB3_DLV_ARM_T:-8} * 1000 ))
+  # The resync destroys and re-creates the TransportStream, so the kernel proof
+  # is a NEW MS-S inode on udp/$SPORT -- and, because the stream alone is not
+  # pixels (MS-S binds BEFORE it configures the encoder), the fd count crossing
+  # $FDSMIN when the fd view exists.  The old proof was the log's
+  # `share_surface_id = $OURID` line.
+  _t0="$(now_ms)"; _deadline=$(( _t0 + ${MIB3_DLV_ARM_T:-8} * 1000 )); _pass=0; _f=""
   while :; do
-    if wait_oracle_ms "share_surface_id = $OURID" 200 "$_mk"; then
-      tstep arm
-      say "HANDOVER ARM OK: encoder built for $OURID (share_surface_id = $OURID) after ${LAST_WAIT}ms"
-      return 0
+    port_probe
+    if port_is_new "$_pre_ino"; then
+      _f=""; fds_view && _f="$(msf_fds)"
+      if ! fds_view || [ "${_f:-0}" -ge "$FDSMIN" ]; then
+        tstep arm
+        say "HANDOVER ARM OK: stream + encoder rebuilt for $OURID (udp/$SPORT mss inode $PP_INO, fds=${_f:-n/a}) after $(( $(now_ms) - _t0 ))ms"
+        return 0
+      fi
+      # a stream with no encoder yet: keep waiting inside the same budget
     fi
-    if wait_oracle_ms "Specified surface \(ID:$OURID\) does not exist" 200 "$_mk"; then
-      say "HANDOVER ARM FAIL: Weston says ivi $OURID does not exist -- the presenter is not committing"
-      return 1
+    # diagnostics at ~1 Hz: the absent-surface wedge is the one case the kernel
+    # cannot name (the stream IS built, the encoder is not)
+    if [ "${NOOR:-0}" != "1" ] && [ $(( _pass % 7 )) -eq 6 ] && oracle_live; then
+      if oracle_diag "Specified surface \(ID:$OURID\) does not exist"; then
+        say "HANDOVER ARM FAIL: Weston says ivi $OURID does not exist -- the presenter is not committing"
+        tstep arm
+        return 1
+      fi
     fi
     [ "$(now_ms)" -ge "$_deadline" ] && break
+    nap "$OPOLL"; _pass=$((_pass+1))
   done
-  say "HANDOVER ARM FAIL: no 'share_surface_id = $OURID' within ${MIB3_DLV_ARM_T:-8}s"; oracle_tail; return 1
+  say "HANDOVER ARM FAIL: no encoder for $OURID within ${MIB3_DLV_ARM_T:-8}s (udp/$SPORT '$PP_CLS', fds=${_f:-n/a})"
+  oracle_tail; return 1
 }
 
 # ----------------------------------------------------------------------------
@@ -716,11 +936,15 @@ handover_arm() {
 #     our create in the same sample window are applied in one pass: stopShare(nav)
 #     frees (ip,port) and startShare(3000) takes it.  The two mutations go out back
 #     to back and the two waits collapse into one.
-#   * MS-S names each failure the moment it happens, so a gate ends early instead of
-#     sitting out a timeout: `Failed to create transportStream` (the (ip,port) dedup
-#     = the re-created-nav trap) and `startShareInternal status = N` (holder wedged)
-#     both mean "resync", while `Specified surface (ID:3000) does not exist` means
-#     the presenter is not committing -- hopeless, stop now.
+#   * MS-S names each failure the moment it happens, and when the capture is
+#     live that name ends the gate early instead of sitting out a timeout:
+#     `Failed to create transportStream` (the (ip,port) dedup = the
+#     re-created-nav trap) and `startShareInternal status = N` (holder wedged)
+#     both mean "resync", while `Specified surface (ID:3000) does not exist`
+#     means the presenter is not committing -- hopeless, stop now.  Without the
+#     capture the SAME decisions come from the kernel, just at timeout speed:
+#     the gate only passes on MS-S owning udp/$SPORT with a NEW inode plus the
+#     fd count, and everything else falls through to the resync rescue.
 #   * a resync is the only thing that clears either wedge, so it is the rescue, run
 #     at most ONCE and gated the same way.
 #
@@ -735,15 +959,41 @@ handover_arm() {
 # during the gate wait and is joined before the resync, so the order is unchanged and
 # most of its cost is hidden.
 # ----------------------------------------------------------------------------
-switch_gate() {   # switch_gate <byte-mark> <budget-ms> -> 0 ok | 1 wedge | 2 absent | 3 timeout
+# ----------------------------------------------------------------------------
+# switch_gate <byte-mark> <budget-ms> -> 0 ok | 1 wedge | 2 absent | 3 timeout
+#
+# PASS needs the KERNEL: MS-S owns udp/$SPORT with an inode the switch has not
+# already seen (SW_PRE_INO, captured before the mutations), plus the fd count
+# when the fd view exists -- the diff applied stopShare(nav)+startShare(3000)
+# in one sample, so a NEW socket means OURS is the only element left to stream.
+# The oracle lines are the ACCELERATOR: they name the wedge early when the
+# capture is live, and without it the same cases resolve at timeout speed
+# through the resync rescue.
+# ----------------------------------------------------------------------------
+switch_gate() {
   sg_mark="$1"; sg_budget="$2"
   sg_deadline=$(( $(now_ms) + sg_budget ))
+  SG_T0="$(now_ms)"; OD_MARK="$sg_mark"; sg_pass=0; sg_f=""
   while :; do
-    wait_oracle_ms "share_surface_id = $OURID" 120 "$sg_mark" && { GATE_WAIT="$LAST_WAIT"; return 0; }
-    wait_oracle_ms "Failed to create transportStream" 60 "$sg_mark" && { GATE_WAIT="$LAST_WAIT"; return 1; }
-    wait_oracle_ms "startShareInternal status = " 60 "$sg_mark"     && { GATE_WAIT="$LAST_WAIT"; return 1; }
-    wait_oracle_ms "Specified surface \(ID:$OURID\) does not exist" 60 "$sg_mark" && { GATE_WAIT="$LAST_WAIT"; return 2; }
+    port_probe
+    if port_is_new "$SW_PRE_INO"; then
+      sg_f=""; fds_view && sg_f="$(msf_fds)"
+      if ! fds_view || [ "${sg_f:-0}" -ge "$FDSMIN" ]; then
+        GATE_WAIT=$(( $(now_ms) - SG_T0 ))
+        [ -z "$sg_f" ] && sg_f="n/a"
+        return 0
+      fi
+    fi
+    if [ "${NOOR:-0}" != "1" ] && [ $(( sg_pass % 7 )) -eq 6 ] && oracle_live; then
+      if oracle_diag "Specified surface \(ID:$OURID\) does not exist"; then
+        GATE_WAIT=$(( $(now_ms) - SG_T0 )); return 2
+      fi
+      if oracle_diag "Failed to create transportStream|startShareInternal status = "; then
+        GATE_WAIT=$(( $(now_ms) - SG_T0 )); return 1
+      fi
+    fi
     [ "$(now_ms)" -ge "$sg_deadline" ] && { GATE_WAIT=$(( $(now_ms) - sg_deadline + sg_budget )); return 3; }
+    nap 0.12; sg_pass=$((sg_pass+1))
   done
 }
 fps_helper() {
@@ -766,6 +1016,9 @@ handover_switch() {
   valid_uri "$SP"   || { say "HANDOVER SWITCH NO-GO: bad sp uri '$SP'"; return 1; }
   [ -n "$SP" ] || { say "HANDOVER SWITCH NO-GO: no streamParameters uri"; return 1; }
   sub0; _mk="$(oracle_mark)"; sub_add mark
+  # the pre-state the gate discriminates on: which socket owns udp/$SPORT right
+  # now (untimed -- it lands in mut_other, one awk over a kernel file)
+  port_probe; SW_PRE_CLS="$PP_CLS"; SW_PRE_INO="${PP_INO:--}"
 
   # ---- [1] the two list mutations, back to back: ONE MS-S sample window ------
   if [ -n "$NAVU" ]; then
@@ -823,11 +1076,11 @@ handover_switch() {
     EXTRA="$EXTRA flush=${FLUSH}ms"
   }
   case "$_g" in
-    0) say "HANDOVER SWITCH OK: encoder built for $OURID in ${GATE_WAIT}ms (single pass, no resync yet)" ;;
+    0) say "HANDOVER SWITCH OK: MS-S is streaming ours (udp/$SPORT new inode, fds=${sg_f:-n/a}) in ${GATE_WAIT}ms (single pass, no resync yet)" ;;
     2) say "HANDOVER SWITCH FAIL: Weston says ivi $OURID does not exist -- the presenter is not committing"
        hand_back_to_nav_rollback "$DISP" "$SP" || true; return 1 ;;
     1) say "HANDOVER SWITCH: MS-S refused the share (dedup/holder) -> resync rescue" ;;
-    *) say "HANDOVER SWITCH: no share within ${MIB3_DLV_SWITCH_T:-6}s -> resync rescue" ;;
+    *) say "HANDOVER SWITCH: no new stream on udp/$SPORT within ${MIB3_DLV_SWITCH_T:-6}s -> resync rescue" ;;
   esac
 
   # join the framerate write BEFORE the resync (the order is load-bearing)
@@ -851,6 +1104,12 @@ handover_switch() {
       bc "switch:rescue-park $_nu"; h DELETE "http://$RSI:$DMP$_nu" >/dev/null; echo
     fi
   fi
+  # the second gate discriminates against the socket MS-S holds RIGHT NOW --
+  # captured BEFORE the resync posts, because the resync itself destroys and
+  # rebuilds that socket, and the gate must see the REBUILD as the new one.
+  # (Capturing it after the posts is a self-defeating gate: it would demand an
+  # inode newer than the one the resync just produced -- the bench caught this.)
+  port_probe; SW_PRE_CLS="$PP_CLS"; SW_PRE_INO="${PP_INO:--}"
   _mk2="$(oracle_mark)"
   bc "switch:arm (resync 0->1)"
   if [ "${MIB3_DLV_RESYNC_FLIP:-1}" = "1" ]; then
@@ -859,10 +1118,10 @@ handover_switch() {
   fi
   h POST "http://$RSI:$DMP$SP" '{"resync":true}' >/dev/null; echo
   _t_resync="$(now_ms)"        # the last wire call of this switch returned here
-  if [ "${NOOR:-0}" = "1" ]; then
-    say "HANDOVER SWITCH: DEGRADED (no oracle) -- mutations sent, resync sent, cannot verify"
+  if ! port_view; then
+    say "HANDOVER SWITCH: DEGRADED (no /proc port view) -- mutations sent, resync sent, cannot verify"
     hs_all=$(( $(now_ms) - hs_all ))
-    tline switch "$hs_all" " (DEGRADED: no oracle, no flush)"
+    tline switch "$hs_all" " (DEGRADED: no port view, no flush)"
     return 0
   fi
   switch_gate "$_mk2" "$_win"; _g2="$?"
@@ -872,13 +1131,13 @@ handover_switch() {
     EXTRA="$EXTRA flush2=${FLUSH2}ms"
   }
   if [ "$_g2" = "0" ]; then
-    say "HANDOVER SWITCH OK: share_surface_id = $OURID after the resync (${GATE_WAIT}ms)"
+    say "HANDOVER SWITCH OK: MS-S rebuilt the stream for ours after the resync (udp/$SPORT, fds=${sg_f:-n/a}, ${GATE_WAIT}ms)"
     hs_all=$(( $(now_ms) - hs_all ))
     tline switch "$hs_all"
     do_verify
     return 0
   fi
-  say "HANDOVER SWITCH FAIL: no encoder for $OURID after the resync (gate=$_g2)"
+  say "HANDOVER SWITCH FAIL: no stream for $OURID after the resync (udp/$SPORT '$PP_CLS', gate=$_g2)"
   oracle_tail
   hand_back_to_nav_rollback "$DISP" "$SP" || true
   return 2
@@ -902,18 +1161,25 @@ hand_back_to_nav_rollback() {
     h POST "http://$RSI:$DMP/displaymanagement/renderingSurfaces" \
       "{\"name\":\"$NAVNAME\",\"display\":\"$_disp\",\"streamParameters\":\"$_sp\",\"topLeftX\":0,\"topLeftY\":0,\"width\":1280,\"height\":480}" >/dev/null; echo
   fi
-  if [ "${NOOR:-0}" != "1" ]; then
-    _mk3="$(oracle_mark)"
-    h POST "http://$RSI:$DMP$_sp" '{"resync":false}' >/dev/null 2>&1; echo; nap_next_second
-    h POST "http://$RSI:$DMP$_sp" '{"resync":true}' >/dev/null 2>&1; echo
-    if wait_oracle_ms "share_surface_id = $NAVID" $(( ${MIB3_DLV_ROLLBACK_T:-6} * 1000 )) "$_mk3"; then
-      say "HANDOVER SWITCH: rollback OK -- the car's map is streaming again"
+  if ! port_view; then
+    nap 3; say "HANDOVER SWITCH: rollback DEGRADED (no /proc port view) -- nav re-created + resync sent"
+    return 0
+  fi
+  port_probe; _rino="$PP_INO"
+  h POST "http://$RSI:$DMP$_sp" '{"resync":false}' >/dev/null 2>&1; echo; nap_next_second
+  h POST "http://$RSI:$DMP$_sp" '{"resync":true}' >/dev/null 2>&1; echo
+  _t0="$(now_ms)"
+  while :; do
+    port_probe
+    if port_is_new "$_rino"; then
+      say "HANDOVER SWITCH: rollback OK -- the car's map is streaming again (MS-S rebuilt udp/$SPORT, inode $PP_INO)"
       return 0
     fi
-    say "HANDOVER SWITCH: rollback FAILED -- the car's map is not streaming; the cluster keeps its last frame"
-    return 1
-  fi
-  return 0
+    [ $(( $(now_ms) - _t0 )) -ge $(( ${MIB3_DLV_ROLLBACK_T:-6} * 1000 )) ] && break
+    nap "$OPOLL"
+  done
+  say "HANDOVER SWITCH: rollback FAILED -- the car's map is not streaming (udp/$SPORT '$PP_CLS'); the cluster keeps its last frame"
+  return 1
 }
 
 
@@ -921,8 +1187,9 @@ hand_back_to_nav_rollback() {
 # handover back [secs] -- THE DOWN DIRECTION: put the cluster back on the car's own
 # map (ivi 33).  Used by transition_ctl.sh's SHUTDOWN/FALLBACK path.
 #
-# Not just `restore`: it is gated on MS-S's own decisions, and it knows the trap that
-# makes a plain "delete ours, create the nav" leave the cluster on our stale frame:
+# Not just `restore`: it is gated on OBSERVABLES (the kernel's port table and
+# the RSI's element list), and it knows the trap that makes a plain "delete
+# ours, create the nav" leave the cluster on our stale frame:
 #
 #   THE RE-CREATED-NAV TRAP.  If the nav engine re-created its element during our
 #   session (the documented behaviour), MS-S's diff identity (surfaceId, ip, port)
@@ -943,24 +1210,21 @@ handover_back() {
   OURU="$(uri_of "$R" $OURNAME)"; NAVU="$(uri_of "$R" $NAVNAME)"
   valid_uri "$DISP" || { say "HANDOVER BACK NO-GO: bad display uri '$DISP'"; return 1; }
   sub0; _mk="$(oracle_mark)"; sub_add mark
+  OD_MARK="$_mk"
 
   # ---- TRAP PREDICTION (cheap, and it saves the whole fast gate) -------------
-  # If the nav engine re-created its element during our session, MS-S already sampled
-  # identity (33, ip, port): it tried startShare, the (ip,port) dedup refused
-  # (`Failed to create transportStream`) and it will NOT retry while that identity
-  # stays in its stream list.  Two independent tells, either sufficient:
-  #   (a) the nav element EXISTS while our session is live (the engine put it back);
-  #   (b) the oracle said `Failed to create transportStream` since our share.
-  # Neither is required: the fast gate below still catches the trap, it just pays its
-  # budget first -- this is an accelerator, not the proof.  The 2 MB `tail | grep`
-  # sits inside the `mutations` span, which is why it is timed separately.
+  # If the nav engine re-created its element during our session, MS-S already
+  # sampled identity (33, ip, port): it tried startShare, the (ip,port) dedup
+  # refused and it will NOT retry while that identity stays in its stream
+  # list.  The tell is RSI TRUTH now -- the nav element EXISTS while our
+  # session is live -- because reading it costs one GET, where the old second
+  # tell (grep the capture for `Failed to create transportStream`) cost a 2 MB
+  # tail+grep on every back.  Neither is required: the fast gate below still
+  # catches the trap, it just pays its budget first.
   _trap=0
   [ -n "$NAVU" ] && _trap=1
-  if [ "$_trap" = "0" ] && [ -f "$MSSLOG" ]; then
-    sub0
-    otail | grep -aqE "Failed to create transportStream" 2>/dev/null && _trap=1
-    sub_add grep
-  fi
+  # the pre-state the gates discriminate on (untimed: one awk over a kernel file)
+  port_probe; _pre="$PP_CLS"; _pre_ino="$PP_INO"
 
   # [1] BOTH mutations in one sample window.  MS-S applies removals first, so a
   #     single pass does stopShare(ours) -> (ip,port) freed -> startShare(33).
@@ -970,17 +1234,16 @@ handover_back() {
     sub0; bc "handover:back:delete-ours $OURU"; sub_add sync
     sub0; h DELETE "http://$RSI:$DMP$OURU" >/dev/null; sub_add del; echo
   else
-    # NOTHING OF OURS IS ATTACHED.  MS-S can only be pointing at ivi $OURID
-    # through OUR element, so there is nothing to take down -- but that does NOT
-    # mean the car's map is streaming: an element can exist while MS-S shares
-    # nothing (that is exactly the FALLBACK state).  So the cheap exit is gated
-    # on MS-S's OWN last decision, not on the element list.
-    _last="$(oracle_last_share)"
-    if [ "${NOOR:-0}" != "1" ] && [ "$_last" = "$NAVID" ]; then
-      say "HANDOVER BACK OK: nothing of ours was attached and MS-S is already on the car's map ($NAVID)"
+    # NOTHING OF OURS IS ATTACHED, so there is nothing to take down -- but
+    # that does NOT mean the car's map is streaming.  The cheap exit is gated
+    # on the KERNEL: MS-S owning udp/$SPORT while the nav element is present
+    # means a nav TransportStream is live (the old gate read the capture's
+    # last share_surface_id line to say the same thing).
+    if [ "$_pre" = "mss" ] && [ -n "$NAVU" ]; then
+      say "HANDOVER BACK OK: nothing of ours was attached and MS-S already owns udp/$SPORT (the car's map is streaming)"
       return 0
     fi
-    say "HANDOVER BACK: nothing of ours was attached (MS-S last share='${_last:-?}')"
+    say "HANDOVER BACK: nothing of ours was attached (udp/$SPORT '$_pre')"
   fi
   if [ -z "$NAVU" ]; then
     [ -n "$SP" ] || { say "HANDOVER BACK NO-GO: no streamParameters uri"; return 1; }
@@ -990,8 +1253,8 @@ handover_back() {
   else
     say "HANDOVER BACK: the nav element is already present (trap predicted: no startShare will come without a resync)"
   fi
-  if [ "${NOOR:-0}" = "1" ]; then
-    say "HANDOVER BACK: DEGRADED (no oracle) -- mutations sent; cannot verify the encoder"
+  if ! port_view; then
+    say "HANDOVER BACK: DEGRADED (no /proc port view) -- mutations sent; cannot watch MS-S rebuild"
     nap 3
     return 0
   fi
@@ -999,42 +1262,59 @@ handover_back() {
   MUTSUB="$(sub_str "$T_LAST")"
   _t_last_mut="$T_MARK"     # the moment the last mutation returned (step end)
 
-  # [2] FAST gate: `share_surface_id = 33`, one MS-S sample + the encoder build.
-  # THE GATE IS `share_surface_id`, NOT `startShare`: a `startShare [id = 33]` is
-  # logged even when Weston has no ivi 33 (MS-S grabs, gets "does not exist", sets
-  # holder=3 and builds NO encoder), so gating on startShare would report success
-  # while the cluster shows nothing.  [STATIC]+[EXEC]
+  # [2] FAST gate: MS-S owns udp/$SPORT AGAIN, with an inode this step has not
+  #     seen (the old gate was `share_surface_id = 33` in the capture).  The
+  #     inode is the discrimination: right after the mutations the port may
+  #     STILL be the old mss socket for up to one MS-S sample, and "mss" alone
+  #     would call that a success.  The fd count is advisory here -- the task's
+  #     own contract -- printed at the moment of the pass, never a blocker.
   if [ "$_trap" = "0" ]; then
-    if wait_oracle_ms "share_surface_id = $NAVID" "$_fast" "$_mk"; then
-      tstep gate
-      # H5 again: last mutation -> MS-S's line visible (see handover_switch)
-      FLUSH=$(( $(now_ms) - _t_last_mut )); [ "$FLUSH" -lt 0 ] && FLUSH=0
-      EXTRA="$EXTRA flush=${FLUSH}ms"
-      say "HANDOVER BACK OK: encoder built for the car's map ($NAVID) after ${LAST_WAIT}ms"
-      tline back "$(( $(now_ms) - hb_t0 ))"
-      return 0
-    fi
-    say "HANDOVER BACK: no nav share within ${MIB3_DLV_BACK_T:-3}s"
+    _t0="$(now_ms)"
+    while :; do
+      port_probe
+      if port_is_new "$_pre_ino"; then
+        tstep gate
+        FLUSH=$(( $(now_ms) - _t_last_mut )); [ "$FLUSH" -lt 0 ] && FLUSH=0
+        EXTRA="$EXTRA flush=${FLUSH}ms"
+        _f=""; fds_view && _f="$(msf_fds)"
+        say "HANDOVER BACK OK: MS-S owns udp/$SPORT again (nav stream rebuilt, inode $PP_INO${_f:+, fds=$_f}) after $(( $(now_ms) - _t0 ))ms"
+        tline back "$(( $(now_ms) - hb_t0 ))"
+        return 0
+      fi
+      [ $(( $(now_ms) - _t0 )) -ge "$_fast" ] && break
+      nap "$OPOLL"
+    done
+    say "HANDOVER BACK: MS-S does not own udp/$SPORT within ${MIB3_DLV_BACK_T:-3}s ('$(port_state)')"
   fi
 
   # [3] THE RESCUE -- forced (predicted) or earned (the fast gate timed out).
   say "HANDOVER BACK: no nav share yet -- forcing a resync (re-created-nav trap)"
   bc "handover:back:resync"
-  _mk2="$(oracle_mark)"
+  port_probe; _ino2="$PP_INO"
   if [ "${MIB3_DLV_RESYNC_FLIP:-1}" = "1" ]; then
     h POST "http://$RSI:$DMP$SP" '{"resync":false}' >/dev/null 2>&1; echo; nap_next_second
   fi
   h POST "http://$RSI:$DMP$SP" '{"resync":true}' >/dev/null 2>&1; echo
   _t_resync="$(now_ms)"
-  if wait_oracle_ms "share_surface_id = $NAVID" $(( _to * 1000 )) "$_mk2"; then
-    tstep rescue
-    FLUSH2=$(( $(now_ms) - _t_resync )); [ "$FLUSH2" -lt 0 ] && FLUSH2=0
-    EXTRA="$EXTRA flush2=${FLUSH2}ms"
-    say "HANDOVER BACK OK (after resync): encoder built for $NAVID"
-    tline back "$(( $(now_ms) - hb_t0 ))"
-    return 0
+  _t1="$(now_ms)"
+  while :; do
+    port_probe
+    if port_is_new "$_ino2"; then
+      tstep rescue
+      FLUSH2=$(( $(now_ms) - _t_resync )); [ "$FLUSH2" -lt 0 ] && FLUSH2=0
+      EXTRA="$EXTRA flush2=${FLUSH2}ms"
+      say "HANDOVER BACK OK (after resync): MS-S rebuilt the nav stream (udp/$SPORT inode ${_ino2:-none} -> $PP_INO)"
+      tline back "$(( $(now_ms) - hb_t0 ))"
+      return 0
+    fi
+    [ $(( $(now_ms) - _t1 )) -ge $(( _to * 1000 )) ] && break
+    nap "$OPOLL"
+  done
+  if [ "$PP_CLS" = "ours" ]; then
+    say "HANDOVER BACK FAIL: udp/$SPORT is still OURS -- the sender must unbind before the car's map can return"
+  else
+    say "HANDOVER BACK FAIL: the car's map is not streaming again (udp/$SPORT '$PP_CLS' after ${_to}s)"
   fi
-  say "HANDOVER BACK FAIL: the car's map is not being shared again (no 'share_surface_id = $NAVID')"
   oracle_tail
   return 2
 }
@@ -1043,13 +1323,24 @@ do_handover() {
   _st="${1:-full}"
   _to="${2:-}"
   bc "handover:start stage=$_st"
-  oracle_ensure          # restart a dead/not-delivering capture before any gate uses it
+  # The capture is DIAGNOSTICS: keep it alive so failures get named early, but
+  # its silence no longer degrades anything -- the gates read the kernel + RSI.
+  oracle_ensure
   if oracle_live; then NOOR=0; else
     NOOR=1
-    say "HANDOVER WARN: the MS-S oracle is silent (port $LOGPORT closed?) -- gates DEGRADE to"
-    say "  fixed waits and the pass/fail verdicts become unverifiable. Read the dash + MS-S fds."
+    say "HANDOVER NOTE: the MS-S log capture is silent (port $LOGPORT closed?) -- the named-failure"
+    say "  diagnostics are off; the gates run on the kernel + the RSI alone."
   fi
-  export NOOR
+  # The port view is the OPPOSITE: the primary gate.  Losing it is the only
+  # thing that still degrades park/back to fixed waits.
+  if port_view; then
+    NOPT=0; port_probe
+    say "port view: udp/$SPORT -> $PP_CLS${PP_INO:+ (inode $PP_INO, uid $PP_UID)}"
+  else
+    NOPT=1
+    say "HANDOVER WARN: no /proc port view ($UDP6F / $UDPF unreadable) -- park/back DEGRADE to fixed waits."
+  fi
+  export NOOR NOPT
   # Every verb reports what its RSI requests cost and what curl returned.  The
   # switch/back verbs already put this on their HANDOVER TIMING line; the single
   # steps (park/attach/arm/full) print it here, so a `--max-time 8` expiry is
@@ -1063,7 +1354,7 @@ do_handover() {
     switch) handover_switch "${_to:-}"; return $? ;;
   esac
   handover_check || return 1
-  handover_park  || { say "STOP: park not observed -- not attaching (run again when MS-S logs STOP STREAMING)"; return 1; }
+  handover_park  || { say "STOP: park not observed -- not attaching (run again when the kernel says udp/$SPORT is free)"; return 1; }
   handover_attach || return $?
   handover_arm    || return $?
   rsi_report
@@ -1072,6 +1363,16 @@ do_handover() {
   say "HANDOVER COMPLETE: look at the cluster. If blank, the ECU may be latched -- an ignition cycle clears it"
 }
 
+
+do_portstate() {   # read-only operator/test verb: who owns udp/$SPORT right now
+  if ! port_view; then
+    say "portstate: no /proc port view ($UDP6F / $UDPF unreadable)"
+    return 1
+  fi
+  port_probe
+  say "udp/$SPORT state=$PP_CLS${PP_INO:+ inode=$PP_INO}${PP_UID:+ uid=$PP_UID}${PP_SRC:+ src=$PP_SRC}"
+  return 0
+}
 
 watch_live() {
   _n="${1:-60}"; _i=0
@@ -1092,6 +1393,7 @@ case "${1:-}" in
   handover) shift; acquire || exit 1; do_handover "${1:-full}" "${2:-}"; exit $? ;;
   restore) acquire || exit 1; do_restore ;;
   verify)  do_verify ;;
+  portstate) do_portstate ;;
   watch)   shift; watch_live "$@" ;;
   oracle)  shift; case "${1:-start}" in
              start) oracle_on ;;
@@ -1099,5 +1401,5 @@ case "${1:-}" in
              tail)  oracle_tail ;;
              *) echo "usage: $0 oracle {start|stop|tail}"; exit 2 ;;
            esac ;;
-  *) echo "usage: $0 {status|apply|handover [check|park|attach|arm|switch [fps]|back [secs]|full]|verify|restore|watch [secs]|oracle {start|stop|tail}}"; exit 2 ;;
+  *) echo "usage: $0 {status|apply|handover [check|park|attach|arm|switch [fps]|back [secs]|full]|verify|restore|portstate|watch [secs]|oracle {start|stop|tail}}"; exit 2 ;;
 esac

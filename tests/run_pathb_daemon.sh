@@ -5,19 +5,24 @@
 #
 # No car, no unit, no injection: the sender, the RSI handover and the kernel port
 # check are all replaced by seam scripts that keep a LOG OF WHAT HAPPENED AND IN
-# WHAT ORDER.  That order is the thing under test -- the two invariants paid for on
-# the car are "park before bind" and "unbind before hand back", and an assertion on
-# a state name cannot see either of them.
+# WHAT ORDER.  That order is the thing under test -- the two invariants paid for
+# on the car are "park before bind" and "unbind before hand back", and an
+# assertion on a state name cannot see either of them.
+#
+# The session signal is the shim's event feed (pathb_event.lines on the unit,
+# written by the pathb_events.py bridge); the bench writes that file directly,
+# which is exactly what the bridge produces.
 #
 #   D0   both scripts are syntactically valid for /bin/sh
-#   D1   no phone -> nothing is touched (no park, no bind)
-#   D2   a 200 ms blip of frames does not trigger a takeover (the debounce)
-#   D3   frames flowing -> TAKEOVER -> ACTIVE, park BEFORE bind
-#   D4   with the car's nav still streaming, bind happens only after park
-#   D5   frames stop -> RELEASE, unbind BEFORE hand back, nav gets the port
+#   D1   no events -> nothing is touched (no park, no bind)
+#   D2   session_started -> TAKEOVER -> ACTIVE, park BEFORE bind
+#   D3   with the car's nav still streaming, bind happens only after park
+#   D4   session_finalized -> RELEASE, unbind BEFORE hand back, nav gets the port
+#   D5   session_failed while ACTIVE -> RELEASE, unbind BEFORE hand back
 #   D6   `pathbctl release` while ACTIVE hands the cluster back
 #   D7   park fails after we bound -> we give the port straight back
-#   D8   the pause marker stops any takeover
+#   D8   the pause marker stops any takeover; a session_started while paused
+#        does nothing, and the daemon survives it
 #   D9   a second daemon refuses to run (single instance)
 #   D10  restart with a sender that still holds the port -> reconcile releases
 #   D11  the sender dying while ACTIVE -> release, then a new sender
@@ -25,6 +30,12 @@
 #   D13  the CLI reports the daemon and its state
 #   D14  a hand-back that fails must NOT report IDLE (it degrades, then recovers)
 #   D15  a takeover that fails before we bind leaves IDLE with the nav restored
+#   D16  session_finalized with nothing held does nothing (the daemon-restart
+#        case: it must not unbind or hand back a cluster it never took)
+#   D17  STALE EVENT LINES ARE TRUNCATED ON START: a previous run's edges in
+#        pathb_event.lines must not be replayed (2026-12-17: a stale
+#        session-finalized released a fresh ACTIVE cluster at restart); the
+#        current session state comes from the bridge's describe re-ask only
 #
 # Usage: sh tests/run_pathb_daemon.sh
 # ============================================================================
@@ -57,9 +68,8 @@ RAM=${PATHB_RAM:?PATHB_RAM must be set for the fake sender}
 S=$RAM/pathb_conn.state
 C=$RAM/pathb_sender.ctl
 H=$RAM/port_held
-P=$RAM/fake_phone
 O=$RAM/order.log
-conn=1; ready=0; bound=0; au=0; out=0; last=""
+conn=1; ready=1; bound=0; last=""
 if [ -n "${FAKE_BOUND:-}" ]; then bound=$FAKE_BOUND; echo us >"$H"; fi
 while :; do
   _c=""; [ -r "$C" ] && _c=$(cat "$C" 2>/dev/null)
@@ -76,14 +86,8 @@ while :; do
                fi ;;
     esac
   fi
-  if [ -f "$P" ]; then
-    au=$((au+1)); ready=1
-    [ "$bound" != "0" ] && out=$((out+1))
-  else
-    ready=0
-  fi
-  printf 'conn=%s ready=%s bound=%s au=%s out=%s ms=0 seq=1\n' \
-         "$conn" "$ready" "$bound" "$au" "$out" >"$S"
+  printf 'conn=%s ready=%s bound=%s au=42 out=42 ms=0 seq=1\n' \
+         "$conn" "$ready" "$bound" >"$S"
   sleep 0.1
 done
 FAKE
@@ -123,14 +127,9 @@ export PATHB_D_BACK_CMD="sh $TMP/back.sh"
 export PATHB_D_PORTFREE_CMD="[ ! -f $TMP/port_held ]"
 export PATHB_DELIVER=/nonexistent
 export PATHB_POLL_MS=100
-export PATHB_READY_STABLE_MS=600
-export PATHB_GRACE_MS=700
-export PATHB_RETRY_MS=600
 export PATHB_TAKEOVER_MS=4000
-export PATHB_RELEASE_MS=4000
 
-phone_on(){  : >"$TMP/fake_phone"; }
-phone_off(){ rm -f "$TMP/fake_phone"; }
+ev(){ printf '%s\n' "$1" >>"$TMP/pathb_event.lines"; }
 reset_all(){
   sh "$DAEMON" stop >/dev/null 2>&1
   [ -f "$TMP/pathb_sender.pid" ] && kill "$(cat "$TMP/pathb_sender.pid")" 2>/dev/null
@@ -139,61 +138,101 @@ reset_all(){
   rm -f "$TMP"/pathb_sender.pid "$TMP"/pathb_conn.state "$TMP"/pathb_sender.ctl \
         "$TMP"/pathb_daemon.state "$TMP"/pathb_daemon.log "$TMP"/pathb_daemon.cmd \
         "$TMP"/pathb_daemon.pause "$TMP"/pathb_daemon.pid "$TMP"/order.log \
-        "$TMP"/port_held "$TMP"/fake_phone "$TMP"/back_fail
+        "$TMP"/port_held "$TMP"/pathb_event.lines "$TMP"/back_fail
 }
 dstart(){ nohup sh "$DAEMON" run >"$TMP/daemon.stdout" 2>&1 & sleep 0.8; }
 dstate(){ sed -n 's/^state=\([A-Z]*\).*/\1/p' "$TMP/pathb_daemon.state" 2>/dev/null; }
 dfield(){ sed -n "s/.*$1=\\([^ ]*\\).*/\\1/p" "$TMP/pathb_daemon.state" 2>/dev/null; }
 wait_state(){ _n=$(( $2 / 50 )); while [ "$_n" -gt 0 ]; do
     [ "$(dstate)" = "$1" ] && return 0; sleep 0.05; _n=$((_n-1)); done; return 1; }
+take_active(){ ev session_started; wait_state ACTIVE 5000; }
 
 echo "############ D0: syntax ############"
 sh -n "$DAEMON" 2>/dev/null && chk d0_daemon_syntax 1 "sh -n" || chk d0_daemon_syntax 0 "sh -n failed"
 sh -n "$CLI" 2>/dev/null && chk d0_cli_syntax 1 "sh -n" || chk d0_cli_syntax 0 "sh -n failed"
 
 echo
-echo "############ D1: no phone, no action ############"
+echo "############ D1: no events, no action ############"
 reset_all; dstart
 sleep 1.2
 chk d1_stays_idle "$( [ "$(dstate)" = "IDLE" ] && echo 1 || echo 0 )" "IDLE"
 chk d1_no_park "$( [ -z "$(first_line park "$TMP/order.log")" ] && echo 1 || echo 0 )" "no park"
 chk d1_no_bind "$( [ -z "$(first_line bind "$TMP/order.log")" ] && echo 1 || echo 0 )" "no bind"
+
+echo
+echo "############ D16: session_finalized with nothing held ############"
+ev session_finalized
+sleep 0.6
+chk d16_no_unbind "$( [ -z "$(first_line unbind "$TMP/order.log")" ] && echo 1 || echo 0 )" "no unbind"
+chk d16_no_back "$( [ -z "$(first_line back "$TMP/order.log")" ] && echo 1 || echo 0 )" "no hand back"
+chk d16_still_idle "$( [ "$(dstate)" = "IDLE" ] && echo 1 || echo 0 )" "IDLE"
 reset_all
 
 echo
-echo "############ D2: a blip is not a session (debounce) ############"
-dstart; phone_on; sleep 0.2; phone_off
+echo "############ D17: stale event lines are truncated on daemon start ############"
+# 2026-12-17: a daemon restart replayed the PREVIOUS run's session edges, and a
+# stale session-finalized released a fresh ACTIVE cluster the moment the new
+# daemon started.  do_run must empty the file before the bridge re-arms; the
+# session's CURRENT edge is re-asked via the bridge's describe, never replayed.
+# (reset_all clears the file too, so the stale lines are written AFTER it -- the
+# file must pre-exist the daemon, which is exactly the restart situation.)
+reset_all
+printf 'session_started\nsession_finalized\nsession_finalized\n' >"$TMP/pathb_event.lines"
+dstart
 sleep 1.2
-chk d2_no_takeover "$( [ -z "$(first_line bind "$TMP/order.log")" ] && echo 1 || echo 0 )" "no bind"
-chk d2_still_idle "$( [ "$(dstate)" = "IDLE" ] && echo 1 || echo 0 )" "IDLE"
+chk d17_lines_truncated "$( [ ! -s "$TMP/pathb_event.lines" ] && echo 1 || echo 0 )" "lines file emptied"
+chk d17_no_back "$( [ -z "$(first_line back "$TMP/order.log")" ] && echo 1 || echo 0 )" "no hand back from stale edges"
+chk d17_stays_idle "$( [ "$(dstate)" = "IDLE" ] && echo 1 || echo 0 )" "IDLE"
+chk d17_truncation_logged "$( has x 'stale event lines truncated' "$TMP/pathb_daemon.log" )" "logged"
+# fresh events still flow after the truncation
+printf 'mss\n' >"$TMP/port_held"
+ev session_started
+if wait_state ACTIVE 5000; then chk d17_live_events_ok 1 "ACTIVE after truncation"; else chk d17_live_events_ok 0 "$(dstate)"; fi
 reset_all
 
 echo
-echo "############ D3/D4: takeover, park BEFORE bind ############"
+echo "############ D2/D3: session_started -> takeover, park BEFORE bind ############"
 printf 'mss\n' >"$TMP/port_held"        # the car's nav owns the port
-dstart; phone_on
-if wait_state ACTIVE 5000; then chk d3_reaches_active 1 "ACTIVE"; else chk d3_reaches_active 0 "$(dstate)"; fi
+dstart
+ev session_started
+if wait_state ACTIVE 5000; then chk d2_reaches_active 1 "ACTIVE"; else chk d2_reaches_active 0 "$(dstate)"; fi
 _p=$(first_line park "$TMP/order.log"); _b=$(first_line bind "$TMP/order.log")
-chk d3_park_happened "$( [ -n "$_p" ] && echo 1 || echo 0 )" "park in the order log"
-chk d3_bind_happened "$( [ -n "$_b" ] && echo 1 || echo 0 )" "bind in the order log"
-chk d4_park_before_bind "$( [ -n "$_p" ] && [ -n "$_b" ] && [ "$_p" -lt "$_b" ] && echo 1 || echo 0 )" "park ($_p) < bind ($_b)"
-chk d3_state_bound "$( [ "$(dfield bound)" = "42989" ] && echo 1 || echo 0 )" "bound=42989"
-chk d4_port_ours "$( [ "$(cat "$TMP/port_held" 2>/dev/null)" = "us" ] && echo 1 || echo 0 )" "port held by us"
+chk d2_park_happened "$( [ -n "$_p" ] && echo 1 || echo 0 )" "park in the order log"
+chk d2_bind_happened "$( [ -n "$_b" ] && echo 1 || echo 0 )" "bind in the order log"
+chk d3_park_before_bind "$( [ -n "$_p" ] && [ -n "$_b" ] && [ "$_p" -lt "$_b" ] && echo 1 || echo 0 )" "park ($_p) < bind ($_b)"
+chk d2_state_bound "$( [ "$(dfield bound)" = "42989" ] && echo 1 || echo 0 )" "bound=42989"
+chk d3_port_ours "$( [ "$(cat "$TMP/port_held" 2>/dev/null)" = "us" ] && echo 1 || echo 0 )" "port held by us"
 
 echo
-echo "############ D5: frames stop -> release, unbind BEFORE hand back ############"
-phone_off
+echo "############ D4: session_finalized -> release, unbind BEFORE hand back ############"
+ev session_finalized
+sleep 0.3
+if wait_state IDLE 6000; then chk d4_back_to_idle 1 "IDLE"; else chk d4_back_to_idle 0 "$(dstate)"; fi
+_u=$(first_line unbind "$TMP/order.log"); _k=$(first_line back "$TMP/order.log")
+chk d4_unbind_before_back "$( [ -n "$_u" ] && [ -n "$_k" ] && [ "$_u" -lt "$_k" ] && echo 1 || echo 0 )" "unbind ($_u) < back ($_k)"
+chk d4_nav_has_the_port "$( [ "$(cat "$TMP/port_held" 2>/dev/null)" = "mss" ] && echo 1 || echo 0 )" "port back to MS-S"
+chk d4_reason_logged "$( has x 'session-finalized' "$TMP/pathb_daemon.log" )" "logged as session-finalized"
+reset_all
+
+echo
+echo "############ D5: session_failed -> release, unbind BEFORE hand back ############"
+printf 'mss\n' >"$TMP/port_held"
+dstart
+take_active >/dev/null 2>&1
+chk d5_was_active "$( [ "$(dstate)" = "ACTIVE" ] && echo 1 || echo 0 )" "ACTIVE first"
+ev session_failed
 sleep 0.3
 if wait_state IDLE 6000; then chk d5_back_to_idle 1 "IDLE"; else chk d5_back_to_idle 0 "$(dstate)"; fi
 _u=$(first_line unbind "$TMP/order.log"); _k=$(first_line back "$TMP/order.log")
 chk d5_unbind_before_back "$( [ -n "$_u" ] && [ -n "$_k" ] && [ "$_u" -lt "$_k" ] && echo 1 || echo 0 )" "unbind ($_u) < back ($_k)"
 chk d5_nav_has_the_port "$( [ "$(cat "$TMP/port_held" 2>/dev/null)" = "mss" ] && echo 1 || echo 0 )" "port back to MS-S"
+chk d5_reason_logged "$( has x 'session-failed' "$TMP/pathb_daemon.log" )" "logged as session-failed"
 reset_all
 
 echo
 echo "############ D6: pathbctl release while ACTIVE ############"
-dstart; phone_on
-wait_state ACTIVE 5000 >/dev/null 2>&1
+dstart
+take_active >/dev/null 2>&1
 PATHB_RAM="$TMP" sh "$CLI" release >/dev/null 2>&1
 if wait_state IDLE 6000; then chk d6_operator_release 1 "IDLE after release"; else chk d6_operator_release 0 "$(dstate)"; fi
 chk d6_back_called "$( [ -n "$(first_line back "$TMP/order.log")" ] && echo 1 || echo 0 )" "hand-back ran"
@@ -203,8 +242,9 @@ reset_all
 echo
 echo "############ D7: park fails after we bound -> give the port back ############"
 export PARK_RC=1
-dstart; phone_on
-sleep 3
+dstart
+take_active >/dev/null 2>&1
+sleep 2
 chk d7_bind_happened "$( [ -n "$(first_line bind "$TMP/order.log")" ] && echo 1 || echo 0 )" "bound first"
 chk d7_unbound_again "$( [ -n "$(first_line unbind "$TMP/order.log")" ] && echo 1 || echo 0 )" "released the port"
 chk d7_handed_back "$( [ -n "$(first_line back "$TMP/order.log")" ] && echo 1 || echo 0 )" "handed the cluster back"
@@ -215,8 +255,9 @@ reset_all
 echo
 echo "############ D8: the pause marker ############"
 : >"$TMP/pathb_daemon.pause"
-dstart; phone_on
-sleep 2
+dstart
+ev session_started
+sleep 1.2
 chk d8_no_takeover "$( [ -z "$(first_line bind "$TMP/order.log")" ] && echo 1 || echo 0 )" "no bind"
 chk d8_idle "$( [ "$(dstate)" = "IDLE" ] && echo 1 || echo 0 )" "IDLE"
 # THE DAEMON MUST STILL BE ALIVE.  An early version left the tick with `break`,
@@ -224,6 +265,7 @@ chk d8_idle "$( [ "$(dstate)" = "IDLE" ] && echo 1 || echo 0 )" "IDLE"
 # the supervisor, and "stayed IDLE" would still have looked correct.
 chk d8_daemon_alive "$( kill -0 "$(cat "$TMP/pathb_daemon.pid" 2>/dev/null)" 2>/dev/null && echo 1 || echo 0 )" "still running"
 rm -f "$TMP/pathb_daemon.pause"
+ev session_started
 if wait_state ACTIVE 5000; then chk d8_resumes 1 "ACTIVE after resume"; else chk d8_resumes 0 "$(dstate)"; fi
 reset_all
 
@@ -263,8 +305,8 @@ reset_all
 
 echo
 echo "############ D11: the sender dying while ACTIVE ############"
-dstart; phone_on
-wait_state ACTIVE 5000 >/dev/null 2>&1
+dstart
+take_active >/dev/null 2>&1
 _spid=$(cat "$TMP/pathb_sender.pid" 2>/dev/null)
 kill -9 "$_spid" 2>/dev/null
 sleep 2
@@ -277,9 +319,9 @@ reset_all
 echo
 echo "############ D14: a hand-back that fails must NOT look like IDLE ############"
 : >"$TMP/back_fail"
-dstart; phone_on
-wait_state ACTIVE 5000 >/dev/null 2>&1
-phone_off
+dstart
+take_active >/dev/null 2>&1
+ev session_finalized
 sleep 0.3
 _i=0; while [ "$_i" -lt 100 ]; do
   [ "$(dstate)" = "DEGRADED" ] && break; sleep 0.05; _i=$((_i+1)); done
@@ -298,7 +340,8 @@ echo "############ D15: a takeover that fails BEFORE we bind ############"
 # this must end in IDLE (nav intact), not DEGRADED.
 export PARK_RC=1 PARK_KEEP_PORT=1
 printf 'mss\n' >"$TMP/port_held"
-dstart; phone_on
+dstart
+ev session_started
 _i=0; while [ "$_i" -lt 200 ]; do
   [ "$(dstate)" = "IDLE" ] && [ -n "$(first_line park "$TMP/order.log")" ] && break
   sleep 0.05; _i=$((_i+1))
@@ -311,8 +354,8 @@ reset_all
 
 echo
 echo "############ D12/D13: the state file and the CLI ############"
-dstart; phone_on
-wait_state ACTIVE 5000 >/dev/null 2>&1
+dstart
+take_active >/dev/null 2>&1
 _line=$(cat "$TMP/pathb_daemon.state" 2>/dev/null)
 chk d12_state_field "$( printf '%s' "$_line" | grep -q '^state=' && echo 1 || echo 0 )" "state="
 chk d12_since_field "$( printf '%s' "$_line" | grep -q 'since_ms=' && echo 1 || echo 0 )" "since_ms="

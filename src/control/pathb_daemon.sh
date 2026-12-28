@@ -12,12 +12,16 @@
 # gone by construction here.
 #
 # THE CONTRACT (all paths under <ram>, default /dev/shm):
+#   IN   pathb_event.lines   from pathb_events.py (the bridge): one line per
+#                            datagram the shim sent to pathb_event.sock.  The
+#                            shim reports the CarPlay session's own edges --
+#                            session_started / session_finalized /
+#                            session_failed -- and ONLY those drive the lease.
+#                            The frame counters are status, not signal: a
+#                            socket is not a session either, since on wireless
+#                            CarPlay the phone's TCP connection stays
+#                            ESTABLISHED long after it leaves.
 #   IN   pathb_conn.state    from mib3clusterstream: conn ready bound au out ms seq
-#                            `au` = access units RECEIVED from the shim, and THIS is
-#                            the session signal.  A socket is not: on wireless
-#                            CarPlay the phone's TCP connection stays ESTABLISHED
-#                            after the phone leaves, so "connected" outlives the
-#                            session by hours.
 #   IN   pathb_daemon.cmd    one-shot operator command ("release")
 #   IN   pathb_daemon.pause  present = never take over
 #   IN   /proc/net/udp{,6}   is the port free? THE proof, not a hint
@@ -26,12 +30,10 @@
 #   OUT  pathb_daemon.log    one line per decision, monotonic ms
 #
 # THE STATES (`owner` is the one resource everybody wants):
-#   IDLE      owner=nav.  Watching `au`; once frames have arrived for READY_STABLE
-#             the phone has a live cluster map and we take over.
+#   IDLE      owner=nav.  Waiting for session_started.
 #   TAKEOVER  owner=nobody (transient): park the nav element, bind the port the
-#             instant the kernel says it is free, wait for one emitted AU.
-#   ACTIVE    owner=us.  When `au` stops advancing for GRACE the session is over,
-#             however healthy the socket still looks.
+#             instant the kernel says it is free.
+#   ACTIVE    owner=us.  Until session_finalized / session_failed.
 #   RELEASE   owner=nobody (transient): unbind (which frees the port), prove it in
 #             the kernel, hand the nav element back, confirm.
 #   DEGRADED  a step did not complete: retry the release on a backoff, never arm.
@@ -55,18 +57,19 @@
 #   PATHB_RAM / PATHB_SOCK / PATHB_MUXER / PATHB_DELIVER
 #                           /dev/shm, <ram>/mib3cluster.sock,
 #                           /tmp/kit/mib3clusterstream, sibling deliver_ctl.sh
-#   PATHB_BENCH=1           skip the unit-only preparation steps
+#   PATHB_BENCH=1           skip the unit-only preparation steps (the bench
+#                           writes pathb_event.lines directly)
 #   PATHB_POLL_MS           200    loop tick
-#   PATHB_READY_STABLE_MS   400    frames must be arriving this long (debounce)
-#   PATHB_GRACE_MS          4500   no new AU this long -> the session is over.
-#                                  The phone pauses 1.5-2.3 s whenever its map is
-#                                  static or a scene changes, and 3.1-4.1 s at
-#                                  guidance start/stop on WIRED CarPlay (measured
-#                                  2026-11-02); at 1.5 s every one of those read as
-#                                  a disconnect (release 3.3 s, re-take 2.6 s = the
-#                                  "5 second" switch the owner saw).
-#   PATHB_RETRY_MS          2000   backoff after a failed takeover
-#   PATHB_TAKEOVER_MS       9000   whole takeover deadline (park + bind + emit)
+#   PATHB_TAKEOVER_MS       25000  whole takeover deadline (park + bind).  The
+#                                  2026-12-17 drive measured the port freeing
+#                                  10.8-12.3 s after the session edge while the
+#                                  oracle-gated park burned 4-6 s inside every
+#                                  mark, so the old 9000 ms died before the
+#                                  kernel ever said free ("TAKEOVER FAIL: the
+#                                  port never became ours within 9000ms").  The
+#                                  deadline is PORT-DRIVEN: all it owes is a
+#                                  roof over MS-S's own ~1 Hz sample clock plus
+#                                  the bind, never a log read.
 #   (the release has no deadline of its own: deliver_ctl.sh's handover gates are
 #    already bounded by MS-S's own 1 Hz clock.)
 #   PATHB_LOG_MAX           65536  log truncated to its last half beyond this
@@ -86,6 +89,10 @@ SSTATE=${PATHB_SENDER_STATE:-$RAM/pathb_conn.state}
 SCTL=${PATHB_SENDER_CTL:-$RAM/pathb_sender.ctl}
 SPIDF=$RAM/pathb_sender.pid
 SLOG=$RAM/pathb_sender.log
+EVSOCK=${PATHB_EVENT_SOCK:-$RAM/pathb_event.sock}
+EVLINES=$RAM/pathb_event.lines
+EVPIDF=$RAM/pathb_events.pid
+EVLOG=$RAM/pathb_events.log
 MUXER=${PATHB_MUXER:-/tmp/kit/mib3clusterstream}
 DELIVER=${PATHB_DELIVER:-$HERE/deliver_ctl.sh}
 DELAYLOG=$RAM/pathb_deliver.log
@@ -95,10 +102,7 @@ BENCH=${PATHB_BENCH:-0}
 SCOMM=${PATHB_D_SENDER_COMM:-}     # bench seam: expected /proc comm of the sender
 
 POLL=${PATHB_POLL_MS:-200}
-READY_STABLE=${PATHB_READY_STABLE_MS:-400}
-GRACE=${PATHB_GRACE_MS:-4500}
-RETRY=${PATHB_RETRY_MS:-2000}
-TAKEOVER_MS=${PATHB_TAKEOVER_MS:-9000}
+TAKEOVER_MS=${PATHB_TAKEOVER_MS:-25000}
 LOG_MAX=${PATHB_LOG_MAX:-65536}
 
 PARK_CMD=${PATHB_D_PARK_CMD:-}
@@ -110,16 +114,19 @@ ST=IDLE
 ST_SINCE=0
 ST_REASON=-
 PORT=""
-STARTED=0SENDER_PID=""
+STARTED=0
+SENDER_PID=""
+BRIDGE_PID=""
 KNOBS_PID=""
 ORACLE_DONE=0
 WHEEL_DONE=0
 PREPARED=0
 SOCK_READY=0
+EV_READY=0
 DISC_AT=0
-ORA_AT=0
+EV_AT=0
 S_CONN=0; S_READY=0; S_BOUND=0; S_AU=0; S_OUT=0; S_MS=0
-LAST_AU=-1; LAST_FLOW=0; FLOW_SINCE=0; DEAD_SINCE=0; NEXT_RETRY=0; RETRY_AT=0; CONN_SINCE=0
+RETRY_AT=0
 
 # ------------------------------------------------------------------ plumbing
 now_ms(){
@@ -145,7 +152,7 @@ NAP_FRAC=1
 sleep 0.05 2>/dev/null || {
   # busybox sleep here rejects fractions, but `usleep` IS an applet (verified on
   # the unit 2026-11-02: `usleep 200000` works).  Without this the whole loop ran
-  # at 1 s granularity -- poll, port race and grace all coarsened together.
+  # at 1 s granularity -- poll, port race and every bounded wait coarsened together.
   NAP_FRAC=0
   usleep 50000 2>/dev/null || NAP_MODE=none
 }
@@ -286,6 +293,114 @@ read_sender(){
 
 ctl(){ printf '%s\n' "$1" >"$SCTL" 2>/dev/null; }
 
+# ------------------------------------------------------------ the event feed
+# The shim reports the CarPlay session's own edges as datagrams; the bridge
+# (pathb_events.py) owns the datagram socket and relays each one as a line in
+# $EVLINES, which is all the loop ever reads.  The bench writes lines directly.
+#
+# STALE LINES ARE NOT STATE.  A daemon restart must not replay the previous
+# run's edges (paid for on the 2026-12-17 drive: a stale session-finalized
+# released a freshly ACTIVE cluster).  do_run truncates the file and resets the
+# read offset BEFORE the bridge starts, and the bridge's one-time `describe`
+# asks the shim for the session's CURRENT edge -- that re-ask is the only
+# replay that is ever wanted.
+
+bridge_script(){
+  for c in "${PATHB_EVENTS:-}" "$HERE/pathb_events.py" /tmp/kit/pathb_events.py; do
+    [ -n "$c" ] && [ -f "$c" ] && { printf '%s' "$c"; return 0; }
+  done
+  return 1
+}
+
+bridge_alive(){
+  _p=${BRIDGE_PID:-}
+  case "${_p:-}" in ''|*[!0-9]*) _p=$(cat "$EVPIDF" 2>/dev/null) ;; esac
+  case "${_p:-}" in ''|*[!0-9]*) return 1 ;; esac
+  kill -0 "$_p" 2>/dev/null || return 1
+  case "$(proc_comm "$_p")" in python*) ;; *) return 1 ;; esac
+  BRIDGE_PID=$_p
+  return 0
+}
+
+bridge_start(){
+  bridge_alive && return 0
+  _m=$(bridge_script) || { log "bridge: pathb_events.py not found"; return 1; }
+  nohup ${PATHB_MPY:-python} "$_m" "$EVSOCK" "$EVLINES" >>"$EVLOG" 2>&1 &
+  BRIDGE_PID=$!
+  printf '%s\n' "$BRIDGE_PID" >"$EVPIDF"
+  # a fresh socket needs its mode and label again (prepare_tick does it once
+  # the file exists)
+  EV_READY=0
+  return 0
+}
+
+bridge_stop(){
+  _p=${BRIDGE_PID:-$(cat "$EVPIDF" 2>/dev/null)}
+  case "${_p:-}" in ''|*[!0-9]*) return 0 ;; esac
+  kill "$_p" 2>/dev/null
+  _i=0
+  while [ "$_i" -lt 10 ]; do
+    kill -0 "$_p" 2>/dev/null || break
+    nap_ms 100; _i=$((_i+1))
+  done
+  kill -9 "$_p" 2>/dev/null
+  rm -f "$EVPIDF"
+  BRIDGE_PID=""
+  return 0
+}
+
+drain_events(){   # every pending line, once per tick; order is preserved
+  [ -r "$EVLINES" ] || return 0
+  _sz=$(wc -c <"$EVLINES" 2>/dev/null | tr -d ' ')
+  case "${_sz:-}" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$_sz" -lt "$EV_AT" ] && EV_AT=0          # the file was rotated under us
+  [ "$_sz" -eq "$EV_AT" ] && return 0
+  _new=$(tail -c +"$(( EV_AT + 1 ))" "$EVLINES" 2>/dev/null)
+  EV_AT=$_sz
+  for _ev in $_new; do
+    case "$_ev" in
+      session_started)   event_started ;;
+      session_finalized) event_ended "session-finalized" ;;
+      session_failed)    event_ended "session-failed" ;;
+      *) log "event: unknown '$_ev' -- ignored" ;;
+    esac
+  done
+  # bounded: the file holds one short line per session edge, but rotate anyway
+  if [ "$_sz" -gt "$LOG_MAX" ]; then : >"$EVLINES" 2>/dev/null; EV_AT=0; fi
+  return 0
+}
+
+event_started(){
+  case "$ST" in
+    IDLE) ;;
+    *)  log "event: session_started ignored in $ST"; return 0 ;;
+  esac
+  if paused; then
+    log "event: session_started while paused -- ignored"
+    return 0
+  fi
+  if [ -z "${PORT:-}" ]; then
+    log "event: session_started with no port yet -- ignored"
+    return 0
+  fi
+  set_state TAKEOVER "session-started"
+  if takeover; then
+    set_state ACTIVE "lease-taken"
+  else
+    release "takeover-failed"; _r=$?
+    settle "takeover-failed" "$_r"
+  fi
+}
+
+event_ended(){   # <reason>: hand the cluster back, if we hold it
+  case "$ST" in
+    ACTIVE|TAKEOVER) ;;
+    *)  log "event: $1 ignored in $ST"; return 0 ;;
+  esac
+  release "$1"; _r=$?
+  settle "$1" "$_r"
+}
+
 # ------------------------------------------------------------------- the port
 port_free(){
   if [ -n "$FREE_CMD" ]; then sh -c "$FREE_CMD" >/dev/null 2>&1; return $?; fi
@@ -356,7 +471,7 @@ takeover(){  # -> 0 on success; the caller sets ACTIVE
   if [ -z "${PORT:-}" ]; then
     discover_port || { log "TAKEOVER: MS-S has no stream yet, so there is no port to take -- not arming"; return 1; }
   fi
-  log "TAKEOVER: phone has frames (au=$S_AU); park + bind"
+  log "TAKEOVER: session started; park + bind"
   park & _parkpid=$!
   _bound=0; _tk_done=0; _tk_done_at=0
   while :; do
@@ -396,17 +511,7 @@ takeover(){  # -> 0 on success; the caller sets ACTIVE
     return 1
   fi
 
-  # FIRST EMIT is the proof the wire is ours and decodable -- not "bound".
-  while :; do
-    read_sender
-    [ "$S_OUT" -gt 0 ] && break
-    if [ $(( $(now_ms) - _t0 )) -ge "$TAKEOVER_MS" ]; then
-      log "TAKEOVER FAIL: bound but nothing was emitted within ${TAKEOVER_MS}ms"
-      return 1
-    fi
-    nap_ms 100
-  done
-  log "TAKEOVER OK: first AU on the wire after $(( $(now_ms) - _t0 ))ms"
+  log "TAKEOVER OK: park + bind complete after $(( $(now_ms) - _t0 ))ms"
   return 0
 }
 
@@ -530,14 +635,15 @@ knobs_once(){   # once per carplay process, never per session (it is a ptrace)
     for _kv in MIB3_SHIM_FPS=60 \
                MIB3_SHIM_PPID=on \
                MIB3_SHIM_VIEWAREAS=1 \
-               MIB3_SHIM_VA_COUNT=4 \
+               MIB3_SHIM_VA_COUNT=5 \
                MIB3_SHIM_VA_VISIBLE=0 \
                MIB3_SHIM_VA_NOOUTSIDE=1 \
                MIB3_SHIM_VA_INITIAL=2 \
                "MIB3_SHIM_VA0=0,0,1280,480,0,0,1280,480" \
-               "MIB3_SHIM_VA1=0,0,1280,480,0,0,1280,440" \
+               "MIB3_SHIM_VA1=0,0,1280,480,439,50,397,375" \
                "MIB3_SHIM_VA2=0,0,1280,480,0,10,1280,400" \
                "MIB3_SHIM_VA3=0,0,1280,480,0,0,1280,360" \
+               "MIB3_SHIM_VA4=0,0,1280,480,0,0,1280,440" \
                "MIB3_SHIM_URL=maps:/car/instrumentcluster/map?showETA=no&maneuverLayout=topAligned&showSpeedLimit=no" \
                MIB3_SHIM_CMDACK=1 \
                MIB3_SHIM_NAVTEXT=filter; do
@@ -546,27 +652,6 @@ knobs_once(){   # once per carplay process, never per session (it is a ptrace)
     KNOBS_PID=$_cp
     log "prepare: shim knobs set for carplay pid $_cp (sink=helper fps=60 navtext=filter ppid=on safearea=v2(400@y10) VA_INITIAL=2, MHI2 scene)"
   fi
-}
-
-oracle_housekeeping(){
-  # THE MS-S LOG IS AN ORACLE, NOT A DATABASE.  Every handover gate marks its
-  # position in it with a `wc -c` over the WHOLE file, so an unrotated log makes
-  # each gate cost its size: measured on the car 2026-11-02, 142 MB -> mut_mark
-  # 1,440 ms, i.e. ~1.4 s of a 2.8 s takeover spent counting a log.  Rotate on a
-  # timer (stop+start also re-opens the write side correctly; truncating in place
-  # would leave curl writing at its old offset).
-  [ "$BENCH" = "1" ] && return 0
-  [ -f "$DELIVER" ] || return 0
-  [ $(( $(now_ms) - ${ORA_AT:-0} )) -ge 15000 ] || return 0
-  ORA_AT=$(now_ms)
-  _sz=$(wc -c <"$RAM/mss.log" 2>/dev/null | tr -d ' ')
-  case "${_sz:-}" in ''|*[!0-9]*) return 0 ;; esac
-  if [ "$_sz" -gt 8388608 ]; then
-    log "oracle: rotating (${_sz} B) -- gates must stay cheap"
-    sh "$DELIVER" oracle stop  >/dev/null 2>&1
-    sh "$DELIVER" oracle start >/dev/null 2>&1
-  fi
-  return 0
 }
 
 prepare_tick(){   # idempotent, cheap; the loop's housekeeping
@@ -584,7 +669,11 @@ prepare_tick(){   # idempotent, cheap; the loop's housekeeping
   # socket yet -- so gating the sender on discovery meant "no sender, no arming"
   # exactly when the phone arrives first (measured on the car 2026-11-02).
   sender_start || return 1
-  oracle_housekeeping
+  # THE EVENT BRIDGE turns the shim's datagrams into the lines file the loop
+  # reads.  The bench writes the lines directly, so it needs no bridge.
+  if [ "$BENCH" != "1" ]; then
+    bridge_start || return 1
+  fi
   if [ -z "${PORT:-}" ]; then
     # Discovery spawns python: retry on a 5 s backoff, never every tick.  A
     # failure here is normal (no stream yet) and is retried by the loop.
@@ -596,8 +685,16 @@ prepare_tick(){   # idempotent, cheap; the loop's housekeeping
   if [ "$BENCH" != "1" ]; then
     knobs_once
     if [ "$ORACLE_DONE" = "0" ] && [ -f "$DELIVER" ]; then
+      # The oracle capture is DIAGNOSTICS since 2026-12-17 (LANE_ORACLELESS_GATES):
+      # no deliver_ctl gate reads it to decide anything -- park/back watch
+      # /proc/net/udp{,6} for MS-S's socket, and attach/arm/switch watch the
+      # kernel + the RSI.  It is kept up because a live capture names a failure
+      # the moment MS-S logs it, which turns a blind wait into a named one.
+      # MIB3_DLV_STICK=/dev/shm keeps deliver_ctl's breadcrumbs in RAM (the
+      # stick remounts read-only mid-drive), and the capture log itself is
+      # ALWAYS tmpfs (deliver_ctl puts mss.log in ${MIB3_DLV_RAM:-/dev/shm}).
       MIB3_DLV_STICK=/dev/shm; export MIB3_DLV_STICK
-      if sh "$DELIVER" oracle start >/dev/null 2>&1; then ORACLE_DONE=1; log "prepare: oracle up"; fi
+      if sh "$DELIVER" oracle start >/dev/null 2>&1; then ORACLE_DONE=1; log "prepare: oracle up (diagnostics)"; fi
     fi
     if [ "$WHEEL_DONE" = "0" ]; then
       _wz=$HERE/wheel_zoom.sh
@@ -616,6 +713,15 @@ prepare_tick(){   # idempotent, cheap; the loop's housekeeping
       chsmack -a carplay::app "$SOCK" >/dev/null 2>&1 || true
     fi
     SOCK_READY=1
+  fi
+  # same for the event socket: the shim must be able to send to it.  EV_READY
+  # is reset by bridge_start, so a restarted bridge gets its label back.
+  if [ -S "$EVSOCK" ] && [ "$EV_READY" = "0" ]; then
+    chmod 0777 "$EVSOCK" 2>/dev/null
+    if [ "$BENCH" != "1" ] && command -v chsmack >/dev/null 2>&1; then
+      chsmack -a carplay::app "$EVSOCK" >/dev/null 2>&1 || true
+    fi
+    EV_READY=1
   fi
   return 0
 }
@@ -647,11 +753,12 @@ do_tick(){
     case "$_cmd" in
       release*) log "cmd: operator release"
                 release "operator"; _r=$?
-                settle "operator-release" "$_r"
-                DEAD_SINCE=0; FLOW_SINCE=0; LAST_AU=$S_AU ;;
+                settle "operator-release" "$_r" ;;
       *) log "cmd: unknown '$_cmd' -- ignored" ;;
     esac
   fi
+
+  drain_events
 
   case "$ST" in
     IDLE)
@@ -659,74 +766,25 @@ do_tick(){
         # should be unreachable: IDLE means the nav owns it.  If it ever happens,
         # say so and let DEGRADED clean it up rather than arming on top.
         set_state DEGRADED "holding-port-in-idle"
-      else
-        if [ "$S_AU" != "$LAST_AU" ]; then
-          if [ "$FLOW_SINCE" = "0" ]; then FLOW_SINCE=$_now; fi
-          LAST_AU=$S_AU; LAST_FLOW=$_now
-        fi
-        if paused; then
-          FLOW_SINCE=0
-        elif [ "$FLOW_SINCE" != "0" ] && [ $(( _now - LAST_FLOW )) -le $(( 2 * POLL )) ] \
-           && [ $(( _now - FLOW_SINCE )) -ge "$READY_STABLE" ] \
-           && [ "${S_AU:-0}" -gt 0 ] \
-           && [ "$_now" -ge "$NEXT_RETRY" ] && [ -n "${PORT:-}" ]; then
-          # ...and a port must exist.  Without one there is nothing to take, and
-          # attempting a takeover would park + hand back every 2 s for no reason
-          # (measured on the car 2026-11-02, fresh boot, MS-S not streaming yet).
-          # Discovery is retried by prepare_tick; we arm as soon as it lands.
-          set_state TAKEOVER "frames-flowing"
-          if takeover; then
-            set_state ACTIVE "lease-taken"; DEAD_SINCE=0; LAST_AU=$S_AU
-          else
-            NEXT_RETRY=$(( $(now_ms) + RETRY ))
-            release "takeover-failed"; _r=$?
-            settle "takeover-failed" "$_r"
-            FLOW_SINCE=0; LAST_AU=$S_AU
-          fi
-        fi
       fi ;;
     ACTIVE)
-      if [ "$S_AU" = "$LAST_AU" ]; then
-        [ "$DEAD_SINCE" = "0" ] && DEAD_SINCE=$_now
-        if [ $(( _now - DEAD_SINCE )) -ge "$GRACE" ]; then
-          log "the session ended: no AU for $(( _now - DEAD_SINCE ))ms (socket=$S_CONN, wireless keeps it open)"
-          release "no-frames"; _r=$?
-          settle "session-ended" "$_r"
-          NEXT_RETRY=$(( $(now_ms) + RETRY )); FLOW_SINCE=0; DEAD_SINCE=0
-        fi
-      else
-        # TOLERATED SILENCE IS LOGGED: the phone pauses at scene changes and that is
-        # not a disconnect, so every pause we sat through is recorded and the next
-        # grace decision is data instead of a guess.  Measured on WIRED CarPlay
-        # 2026-11-02: 3.1-4.1 s at guidance start/stop (wireless 1.5-2.3 s), which
-        # is why GRACE is 4500 ms -- just above the worst pause.
-        if [ "${DEAD_SINCE:-0}" != "0" ]; then
-          _gap=$(( _now - DEAD_SINCE ))
-          [ "$_gap" -ge 2000 ] && log "tolerated a ${_gap}ms silence (phone paused; not a disconnect)"
-        fi
-        LAST_AU=$S_AU; DEAD_SINCE=0
-      fi
-      if [ "$ST" = "ACTIVE" ]; then
-        if ! sender_alive; then
-          log "the sender died while we owned the cluster"
-          release "sender-lost"; _r=$?
-          settle "sender-lost" "$_r"
-          NEXT_RETRY=$(( $(now_ms) + RETRY )); FLOW_SINCE=0; DEAD_SINCE=0
-        elif [ "${S_BOUND:-0}" = "0" ]; then
-          # THE KERNEL DECIDES OWNERSHIP, NOT THE FILE.  The sender rewrites its
-          # state file ~5x/s, so a reading taken mid-write says "bound=0" and
-          # nothing else is true -- and acting on it costs the driver the map for
-          # seconds (measured on the car: one 3.5 s blink).  A port claim of zero is
-          # therefore only real if the KERNEL also says the port is free; if it is
-          # still bound, the sender is alive (checked above) and this was a bad read.
-          if [ -n "${PORT:-}" ] && ! port_free; then
-            log "ACTIVE: sender reported bound=0 but the kernel still holds udp/$PORT -- bad read, ignoring"
-          else
-            log "the sender released the port (the kernel agrees it is free)"
-            release "port-lost"; _r=$?
-            settle "port-lost" "$_r"
-            NEXT_RETRY=$(( $(now_ms) + RETRY )); FLOW_SINCE=0; DEAD_SINCE=0
-          fi
+      if ! sender_alive; then
+        log "the sender died while we owned the cluster"
+        release "sender-lost"; _r=$?
+        settle "sender-lost" "$_r"
+      elif [ "${S_BOUND:-0}" = "0" ]; then
+        # THE KERNEL DECIDES OWNERSHIP, NOT THE FILE.  The sender rewrites its
+        # state file ~5x/s, so a reading taken mid-write says "bound=0" and
+        # nothing else is true -- and acting on it costs the driver the map for
+        # seconds (measured on the car: one 3.5 s blink).  A port claim of zero is
+        # therefore only real if the KERNEL also says the port is free; if it is
+        # still bound, the sender is alive (checked above) and this was a bad read.
+        if [ -n "${PORT:-}" ] && ! port_free; then
+          log "ACTIVE: sender reported bound=0 but the kernel still holds udp/$PORT -- bad read, ignoring"
+        else
+          log "the sender released the port (the kernel agrees it is free)"
+          release "port-lost"; _r=$?
+          settle "port-lost" "$_r"
         fi
       fi ;;
     DEGRADED)
@@ -737,9 +795,7 @@ do_tick(){
         RETRY_AT=$_now
         log "DEGRADED: retrying the release (${ST_REASON:-?})"
         release "retry"; _r=$?
-        if settle "recovered" "$_r"; then
-          NEXT_RETRY=$(( $(now_ms) + RETRY )); FLOW_SINCE=0; LAST_AU=$S_AU
-        fi
+        settle "recovered" "$_r"
       fi ;;
   esac
   state_write
@@ -755,23 +811,39 @@ do_run(){
   printf '%s\n' "$_me" >"$PIDF"
   STARTED=$(now_ms); ST_SINCE=$STARTED
   : >"$LOG" 2>/dev/null
-  log "daemon start pid=$_me poll=${POLL}ms ready=${READY_STABLE}ms grace=${GRACE}ms"
+  log "daemon start pid=$_me poll=${POLL}ms events=$EVLINES"
   if [ "$NAP_FRAC" = "1" ]; then log "clock: fractional sleep"
   elif [ "$NAP_MODE" != "none" ]; then log "clock: usleep ($(( POLL ))ms tick)"
   else log "WARN no fractional sleep and no usleep -- every wait degrades to 1s"; fi
   if [ "$BENCH" != "1" ]; then
-    trap 'log "daemon stop (signal)"; read_sender; [ "${S_BOUND:-0}" != "0" ] && release "daemon-stop"; sender_stop; rm -f "$PIDF"; exit 0' INT TERM HUP
+    trap 'log "daemon stop (signal)"; read_sender; [ "${S_BOUND:-0}" != "0" ] && release "daemon-stop"; sender_stop; bridge_stop; rm -f "$PIDF"; exit 0' INT TERM HUP
   else
     trap 'rm -f "$PIDF"; exit 0' INT TERM HUP
+  fi
+  # STALE EVENTS ARE NOT STATE (2026-12-17): the file may still hold a previous
+  # daemon's session edges, and replaying them released a fresh ACTIVE cluster
+  # the moment the new daemon started.  Truncate before the bridge (re)starts,
+  # so its one-time `describe` re-ask -- and only that -- rebuilds the truth.
+  if [ -f "$EVLINES" ]; then
+    _stale=$(wc -c <"$EVLINES" 2>/dev/null | tr -d ' ')
+    : >"$EVLINES" 2>/dev/null
+    EV_AT=0
+    [ -n "${_stale:-}" ] && [ "$_stale" != "0" ] && \
+      log "start: stale event lines truncated (${_stale} B dropped; describe will re-ask the shim)"
   fi
   # ONE SENDER, AND IT IS OURS.  A previous daemon's sender survives (it is nohup'd
   # and orphaned) and an OLDER BINARY then keeps running with the old behaviour
   # while every counter looks right -- measured on the car 2026-11-02: a restarted
   # daemon adopted a pre-fix sender and the flap continued.  So: kill it, reconcile,
-  # then start a fresh one.
+  # then start a fresh one.  The bridge gets the same treatment: a stale bridge
+  # still bound to the event socket would swallow every datagram.
   if sender_alive; then
     log "start: stopping a previous daemon's sender (pid $SENDER_PID)"
     sender_stop
+  fi
+  if [ "$BENCH" != "1" ] && bridge_alive; then
+    log "start: stopping a previous daemon's event bridge (pid $BRIDGE_PID)"
+    bridge_stop
   fi
   reconcile
   prepare_tick || log "prepare: not ready yet -- will retry"

@@ -6,11 +6,11 @@
  * receive the compressed video the phone sends for it, and hand those frames
  * to a separate process that puts them on the instrument cluster.
  *
- * The file is split into numbered sections. The three intercepted entry points
+ * The file is split into numbered sections. The four intercepted entry points
  * are DECLARED first (section 1); their bodies live with the feature they
  * implement - the display advertisement in section 11, the /info dictionary in
- * section 12, the stream setup in section 19. Everything below a body supports
- * it.
+ * section 12, the stream setup in section 19, the session delegate in
+ * section 22. Everything below a body supports it.
  *
  * Nothing in here draws anything. The only outbound path is a socket.
  *
@@ -21,15 +21,16 @@
 #include "mib3shim.h"
 
 /* ---------------------------------------------------------------------------
- * SECTION 1 - THE THREE ENTRY POINTS
+ * SECTION 1 - THE FOUR ENTRY POINTS
  *
- * The injector repoints three call sites inside the running carplay process at
- * the three functions below. Each one calls the original first, then adds what
+ * The injector repoints four call sites inside the running carplay process at
+ * the four functions below. Each one calls the original first, then adds what
  * the head unit does not do.
  *
  *   AirPlayInfoArrayAddScreenDisplay  - add a display to the list
  *   AirPlayCopyServerInfo             - build the /info dictionary
  *   AirPlayReceiverSessionSetup       - handle a stream request
+ *   AirPlayReceiverSessionSetDelegate - install the session callbacks
  *
  * Section 21 (the PPID profile patch) lives at the foot of the file, beside the
  * navigation-text gate it resembles: it owns its own memory writes and needs
@@ -115,6 +116,7 @@ static void resolve_all_symbols(void)
 
     the_real_add_screen_display = lookup_symbol("AirPlayInfoArrayAddScreenDisplay");
     the_real_session_setup      = lookup_symbol("AirPlayReceiverSessionSetup");
+    the_real_session_set_delegate = lookup_symbol("AirPlayReceiverSessionSetDelegate");
     the_real_copy_server_info   = lookup_symbol("AirPlayCopyServerInfo");
 
     if (the_real_add_screen_display)
@@ -1502,17 +1504,30 @@ static int send_command(void *session, const char *commandType,
     return send_command_with_acknowledgement(session, commandType, parameters, -1);
 }
 
+/* The scene URL is read from the environment on every showUI, so a live
+ * setenv("MIB3_SHIM_URL") (target_env.py, the control inbox) takes effect on
+ * the next showUI without a new phone session.  Falls back to the address
+ * cached at advertisement time, then to the proven default. */
+static const char *current_cluster_scene_address(void)
+{
+    const char *configured = getenv("MIB3_SHIM_URL");
+    if (configured && configured[0]) return configured;
+    return cluster_scene_address[0] ? cluster_scene_address : DEFAULT_CLUSTER_SCENE;
+}
+
 static void command_show_scene(void *session, const char *reason)
 {
     mutableCoreFoundationDictionary parameters;
+    const char *sceneAddress;
 
     if (!read_flag_setting("MIB3_SHIM_CMDS", 1) || !session) return;
     if (!cluster_display_identifier[0]) return;
 
     parameters = make_parameters_with_display_identifier();
     if (!parameters) return;
-    dictionary_put_text(parameters, "url",
-                        cluster_scene_address[0] ? cluster_scene_address : DEFAULT_CLUSTER_SCENE);
+    sceneAddress = current_cluster_scene_address();
+    dictionary_put_text(parameters, "url", sceneAddress);
+    log_message("commands/show-scene-url", sceneAddress);
     log_number("commands", "show scene result", (word64)(word32)send_command(
                    session, "showUI", parameters), 0);
     log_message("commands/show-scene-reason", reason ? reason : "?");
@@ -1631,6 +1646,40 @@ static workQueue zoomStepQueue;
 static workQueue viewAreaQueue;
 static workQueue appearanceQueue;
 
+/* Scene-address requests queued by "u <url>" / "url <url>" / "showui [<url>]".
+ * Same contract as the other queues: the socket listener only queues; the
+ * receiver thread (which owns a valid session) applies the address and ships
+ * showUI + forceKeyFrame.  An empty entry means "re-send the current url". */
+#define SCENE_QUEUE_CAPACITY 4
+#define SCENE_ADDRESS_MAX 160
+static char sceneAddressQueue[SCENE_QUEUE_CAPACITY][SCENE_ADDRESS_MAX];
+static volatile int sceneAddressWriteIndex = 0;
+static volatile int sceneAddressReadIndex = 0;
+static volatile int sceneAddressDropped = 0;
+
+static int scene_address_push(const char *text, int length)
+{
+    int nextWrite = (sceneAddressWriteIndex + 1) % SCENE_QUEUE_CAPACITY;
+    int index = 0;
+
+    while (length > 0 && (text[length - 1] == ' ' || text[length - 1] == '\t')) length--;
+    if (length >= SCENE_ADDRESS_MAX) {
+        log_message("scene", "address too long - ignored");
+        return 0;
+    }
+    if (nextWrite == sceneAddressReadIndex) {
+        sceneAddressDropped++;
+        return 0;
+    }
+    while (index < length) {
+        sceneAddressQueue[sceneAddressWriteIndex][index] = text[index];
+        index++;
+    }
+    sceneAddressQueue[sceneAddressWriteIndex][index] = '\0';
+    sceneAddressWriteIndex = nextWrite;
+    return 1;
+}
+
 static int queue_push(workQueue *queue, int value)
 {
     int nextWrite = (queue->writeIndex + 1) % QUEUE_CAPACITY;
@@ -1653,8 +1702,9 @@ static int queue_pop(workQueue *queue, int *valueOut)
 
 
 /* one line grammar: "+1" / "-1" zoom, "v2" / "next" / "prev" view area,
- * "a map 1 0" appearance, "ppid off" / "ppid on" / "ppid <16 hex>" the
- * profile patch. Anything unrecognised is logged and ignored. */
+ * "a map 1 0" appearance, "u <url>" / "url <url>" / "showui [<url>]" live
+ * scene change, "ppid off" / "ppid on" / "ppid <16 hex>" the profile patch.
+ * Anything unrecognised is logged and ignored. */
 static int token_equals(const char *text, int length, const char *expected)
 {
     int index;
@@ -1674,6 +1724,35 @@ static void handle_control_line(const char *text, int length)
     int index = 0;
 
     if (length <= 0) return;
+
+    {
+        int tokenStart = 0;
+        int tokenEnd;
+        int tokenLength;
+        int isSceneCommand;
+
+        while (tokenStart < length && (text[tokenStart] == ' ' || text[tokenStart] == '\t'))
+            tokenStart++;
+        tokenEnd = tokenStart;
+        while (tokenEnd < length && text[tokenEnd] != ' ' && text[tokenEnd] != '\t')
+            tokenEnd++;
+        tokenLength = tokenEnd - tokenStart;
+        isSceneCommand = (tokenLength == 1 && (text[tokenStart] == 'u' || text[tokenStart] == 'U'))
+                      || token_equals(text + tokenStart, tokenLength, "url")
+                      || token_equals(text + tokenStart, tokenLength, "showui")
+                      || token_equals(text + tokenStart, tokenLength, "scene");
+        if (isSceneCommand) {
+            int argumentStart = tokenEnd;
+            while (argumentStart < length
+                   && (text[argumentStart] == ' ' || text[argumentStart] == '\t'))
+                argumentStart++;
+            if (scene_address_push(text + argumentStart, length - argumentStart))
+                log_message("scene", "address queued");
+            else
+                log_message("scene", "queue full or bad address - dropped");
+            return;
+        }
+    }
 
     if (text[0] == 'a' || text[0] == 'A') {
         int isMap = 0;
@@ -1759,7 +1838,7 @@ static void *control_socket_thread(void *argument)
 {
     const char *socketPath = (const char *)argument;
     struct { unsigned short family; char path[108]; } address;
-    struct { int descriptor; char line[64]; int length; } clients[8];
+    struct { int descriptor; char line[256]; int length; } clients[8];
     int listener;
     int clientIndex;
 
@@ -1914,6 +1993,46 @@ static void drain_queues(void *session)
     while (queue_pop(&appearanceQueue, &value)) {
         command_set_appearance(session, (value >> 24) & 0xff,
                                (value >> 12) & 0xfff, value & 0xfff);
+    }
+    while (sceneAddressReadIndex != sceneAddressWriteIndex) {
+        char address[SCENE_ADDRESS_MAX];
+        const char *configured;
+        int slot = sceneAddressReadIndex;
+        int index = 0;
+
+        while (index < SCENE_ADDRESS_MAX - 1 && sceneAddressQueue[slot][index]) {
+            address[index] = sceneAddressQueue[slot][index];
+            index++;
+        }
+        address[index] = '\0';
+        sceneAddressReadIndex = (slot + 1) % SCENE_QUEUE_CAPACITY;
+
+        if (address[0]) {
+            unsigned long length = 0;
+            while (address[length] && length < sizeof(cluster_scene_address) - 1) {
+                cluster_scene_address[length] = address[length];
+                length++;
+            }
+            cluster_scene_address[length] = '\0';
+            setenv("MIB3_SHIM_URL", cluster_scene_address, 1);
+        } else {
+            configured = getenv("MIB3_SHIM_URL");
+            if (configured && configured[0]) {
+                unsigned long length = 0;
+                while (configured[length] && length < sizeof(cluster_scene_address) - 1) {
+                    cluster_scene_address[length] = configured[length];
+                    length++;
+                }
+                cluster_scene_address[length] = '\0';
+            }
+        }
+        log_message("scene", "resending scene to phone");
+        command_show_scene(session, "control socket scene");
+        command_request_keyframe(session, "control socket scene");
+    }
+    if (sceneAddressDropped) {
+        log_number("scene", "requests dropped", (word64)sceneAddressDropped, 0);
+        sceneAddressDropped = 0;
     }
 }
 
@@ -3090,5 +3209,271 @@ static void handle_ppid_command(const char *text, int length)
     log_message("ppid", "knob set from the control inbox; the state line follows");
 }
 
+
+/* ---------------------------------------------------------------------------
+ * SECTION 22 - SESSION EVENTS FOR THE SUPERVISOR  (entry point 4)
+ *
+ * The Path B daemon used to infer the session from the frame counter, which
+ * made every phone pause a guess. The framework instead reports the session's
+ * own edges, and this section relays them as one datagram each to the
+ * daemon's event socket, then calls the original callback:
+ *
+ *   handleSessionStarted    -> "session_started"    (the daemon takes over)
+ *   handleSessionFinalized -> "session_finalized"  (the daemon hands back)
+ *   handleSessionFailed    -> "session_failed"     (the daemon hands back)
+ *
+ * Started and Finalized arrive through the per-session delegate table, whose
+ * installation (AirPlayReceiverSessionSetDelegate, 12 pointers, memcpy'd into
+ * the session) the injector repoints here - so the hook is one table rewrite
+ * before the real call. Failed lives in the SERVER delegate table, installed
+ * before the shim was injected, so its stored pointers are found by scanning
+ * the writable mappings for the callback's address and repointing each
+ * occurrence (the same value scan the injector uses, done from inside).
+ * ------------------------------------------------------------------------- */
+
+#define EVENT_SOCKET_PATH "/dev/shm/pathb_event.sock"
+#define ASK_SOCKET_PATH   "/dev/shm/pathb_ask.sock"
+#define FAILED_CALLBACK_NAME \
+    "_ZN22CarPlayServerCallbacks19handleSessionFailedEP28AirPlayReceiverServerPrivateiPv"
+#define STARTED_CALLBACK_NAME \
+    "_ZN23CarPlaySessionCallbacks20handleSessionStartedEP29AirPlayReceiverSessionPrivatePv"
+#define FINALIZED_CALLBACK_NAME \
+    "_ZN23CarPlaySessionCallbacks22handleSessionFinalizedEP29AirPlayReceiverSessionPrivatePv"
+#define DELEGATE_TABLE_ENTRIES 12
+/* the original failed callback is stored XORed: the writable scan looks for
+ * its raw address, and the shim's own storage must never match it */
+#define FAILED_CALLBACK_XOR_KEY 0x6d69623342534849ULL
+
+static int event_socket_descriptor = -1;
+static volatile int session_is_up = 0;
+static int session_events_are_armed = 0;
+static void *original_session_started;
+static void *original_session_finalized;
+static word64 original_session_failed_xor = 0;
+static void *delegate_table[DELEGATE_TABLE_ENTRIES];
+
+static void send_event(const char *text)
+{
+    struct { unsigned short family; char path[108]; } address;
+
+    if (event_socket_descriptor < 0) {
+        event_socket_descriptor = socket(SOCKET_DOMAIN_UNIX, SOCKET_DATAGRAM, 0);
+        if (event_socket_descriptor < 0) return;
+    }
+    memset(&address, 0, sizeof(address));
+    address.family = ADDRESS_FAMILY_UNIX;
+    {
+        unsigned long index = 0;
+        while (EVENT_SOCKET_PATH[index] && index < sizeof(address.path) - 1) {
+            address.path[index] = EVENT_SOCKET_PATH[index];
+            index++;
+        }
+    }
+    /* fire and forget: no listener, a full queue, any error - ignored */
+    sendto(event_socket_descriptor, text, strlen(text),
+           SEND_FLAG_NO_SIGNAL | SEND_FLAG_DO_NOT_WAIT,
+           &address, (unsigned int)sizeof(address));
+}
+
+static void shim_session_started(void *session, void *context)
+{
+    session_is_up = 1;
+    send_event("session_started");
+    if (original_session_started)
+        ((void (*)(void *, void *))original_session_started)(session, context);
+}
+
+static void shim_session_finalized(void *session, void *context)
+{
+    session_is_up = 0;
+    send_event("session_finalized");
+    if (original_session_finalized)
+        ((void (*)(void *, void *))original_session_finalized)(session, context);
+}
+
+static void shim_session_failed(void *server, int status, void *context)
+{
+    void *original = (void *)(original_session_failed_xor ^ FAILED_CALLBACK_XOR_KEY);
+
+    session_is_up = 0;
+    send_event("session_failed");
+    if (original)
+        ((void (*)(void *, int, void *))original)(server, status, context);
+}
+
+/* field 3 of a maps line is "start-end"; this parses the second address */
+static unsigned long maps_line_second_address(const char *line)
+{
+    while (line[0] && line[0] != '-') line++;
+    if (line[0] != '-') return 0;
+    return maps_line_start_address(line + 1);
+}
+
+/* both flags are required: 'r' so the scan may read it, 'w' so a hit can be
+ * rewritten without an mprotect */
+static int maps_line_is_read_write(const char *line)
+{
+    unsigned long index = 0;
+    while (line[index] && line[index] != ' ') index++;
+    if (!line[index]) return 0;
+    return line[index + 1] == 'r' && line[index + 2] == 'w';
+}
+
+static void scan_writable_for_value(word64 target, word64 replacement)
+{
+    char line[320];
+    char stackProbe;               /* marks this thread's stack, skipped below */
+    unsigned long lineLength = 0;
+    unsigned long replacements = 0;
+    int descriptor;
+
+    descriptor = open("/proc/self/maps", 0 /* read only */);
+    if (descriptor < 0) return;
+
+    for (;;) {
+        char chunk[1024];
+        long received = read(descriptor, chunk, sizeof(chunk));
+        long index;
+
+        if (received <= 0) break;
+        for (index = 0; index < received; index++) {
+            if (chunk[index] != '\n') {
+                if (lineLength < sizeof(line) - 1) line[lineLength++] = chunk[index];
+                continue;
+            }
+            line[lineLength] = '\0';
+            lineLength = 0;
+            if (maps_line_is_read_write(line)) {
+                unsigned long start = maps_line_start_address(line);
+                unsigned long end = maps_line_second_address(line);
+                if (start && end > start && end - start <= (64UL << 20)
+                    && !((unsigned long)&stackProbe >= start
+                         && (unsigned long)&stackProbe < end)) {
+                    word64 *scan = (word64 *)start;
+                    unsigned long count = (end - start) / 8;
+                    while (count--) {
+                        if (*scan == target) { *scan = replacement; replacements++; }
+                        scan++;
+                    }
+                }
+            }
+        }
+    }
+    close(descriptor);
+    if (replacements)
+        log_number("session-events", "failed-callback slots repointed", replacements, 0);
+}
+
+/* the daemon asks "describe" here when it starts mid-session; the reply is
+ * the same word as the event, so a missed session_started is recovered */
+static void *ask_socket_thread(void *argument)
+{
+    struct { unsigned short family; char path[108]; } address;
+    int descriptor;
+
+    (void)argument;
+    unlink(ASK_SOCKET_PATH);
+    descriptor = socket(SOCKET_DOMAIN_UNIX, SOCKET_DATAGRAM, 0);
+    if (descriptor < 0) return 0;
+
+    memset(&address, 0, sizeof(address));
+    address.family = ADDRESS_FAMILY_UNIX;
+    {
+        unsigned long index = 0;
+        while (ASK_SOCKET_PATH[index] && index < sizeof(address.path) - 1) {
+            address.path[index] = ASK_SOCKET_PATH[index];
+            index++;
+        }
+    }
+    if (bind(descriptor, &address, (unsigned int)sizeof(address)) != 0) {
+        close(descriptor);
+        return 0;
+    }
+
+    for (;;) {
+        struct { int descriptor; short events; short returnedEvents; } polled[1];
+        struct { unsigned short family; char path[108]; } sender;
+        char incoming[32];
+        unsigned int senderLength = sizeof(sender);
+        long received;
+
+        polled[0].descriptor = descriptor;
+        polled[0].events = POLL_READABLE;
+        polled[0].returnedEvents = 0;
+        if (poll(polled, 1, -1) < 0) continue;
+
+        memset(&sender, 0, sizeof(sender));
+        received = recvfrom(descriptor, incoming, sizeof(incoming) - 1, 0,
+                            &sender, &senderLength);
+        if (received <= 0) continue;
+        incoming[received] = '\0';
+        if (strcmp(incoming, "describe") == 0 && session_is_up)
+            sendto(descriptor, "session_started", strlen("session_started"),
+                   SEND_FLAG_NO_SIGNAL | SEND_FLAG_DO_NOT_WAIT,
+                   &sender, senderLength);
+    }
+    return 0;
+}
+
+static void ensure_session_events(void)
+{
+    void *failedCallback;
+    void *thread = 0;
+
+    if (session_events_are_armed) return;
+    session_events_are_armed = 1;
+
+    failedCallback = lookup_symbol(FAILED_CALLBACK_NAME);
+    if (failedCallback) {
+        original_session_failed_xor = (word64)failedCallback ^ FAILED_CALLBACK_XOR_KEY;
+        scan_writable_for_value((word64)failedCallback,
+                                (word64)(unsigned long)&shim_session_failed);
+    } else {
+        log_message("session-events",
+                    "the failed callback was not found - failures stay unreported");
+    }
+
+    if (!create_thread
+        || create_thread(&thread, 0, ask_socket_thread, 0) != 0)
+        log_message("session-events", "ask socket thread creation failed");
+}
+
+void AirPlayReceiverSessionSetDelegate(void *session, void *table)
+{
+    int replaced = 0;
+
+    resolve_all_symbols();
+    ensure_ppid_state();
+    ensure_session_events();
+
+    if (table) {
+        int index;
+
+        if (!original_session_started)
+            original_session_started = lookup_symbol(STARTED_CALLBACK_NAME);
+        if (!original_session_finalized)
+            original_session_finalized = lookup_symbol(FINALIZED_CALLBACK_NAME);
+
+        memcpy(delegate_table, table, sizeof(delegate_table));
+        for (index = 0; index < DELEGATE_TABLE_ENTRIES; index++) {
+            if (original_session_started
+                && delegate_table[index] == original_session_started) {
+                delegate_table[index] = (void *)&shim_session_started;
+                replaced++;
+            } else if (original_session_finalized
+                       && delegate_table[index] == original_session_finalized) {
+                delegate_table[index] = (void *)&shim_session_finalized;
+                replaced++;
+            }
+        }
+        table = delegate_table;
+    }
+
+    if (the_real_session_set_delegate)
+        ((void (*)(void *, void *))the_real_session_set_delegate)(session, table);
+
+    if (replaced) log_message("session-delegate", "session delegate hooked");
+    else          log_message("session-delegate", "no session callbacks in the delegate table");
+}
 
 

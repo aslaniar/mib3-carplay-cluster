@@ -35,12 +35,14 @@ PTRACE_DETACH = 17
 WALL = getattr(os, "WALL", 0x40000000)
 
 # (symbol, defining library, library whose GOT holds the call slot)
-# AirPlayInfoArrayAddScreenDisplay is called FROM libCarPlayAppFramework, so its
-# slot lives there; the other two are intra-libAirPlay calls via libAirPlay's own
-# PLT, so their slots live in libAirPlay (verified: R_AARCH64_JUMP_SLOT
-# .got+0x3ec40 -> AirPlayCopyServerInfo; .got+0x3e440 -> AirPlayReceiverSessionSetup).
+# AirPlayInfoArrayAddScreenDisplay and AirPlayReceiverSessionSetDelegate are
+# called FROM libCarPlayAppFramework, so their slots live there; the other two
+# are intra-libAirPlay calls via libAirPlay's own PLT, so their slots live in
+# libAirPlay (verified: R_AARCH64_JUMP_SLOT .got+0x3ec40 ->
+# AirPlayCopyServerInfo; .got+0x3e440 -> AirPlayReceiverSessionSetup).
 SEAMS = (
     ("AirPlayInfoArrayAddScreenDisplay", "libAirPlay.so", "libCarPlayAppFramework.so"),
+    ("AirPlayReceiverSessionSetDelegate", "libAirPlay.so", "libCarPlayAppFramework.so"),
     ("AirPlayReceiverSessionSetup",     "libAirPlay.so", "libAirPlay.so"),
     ("AirPlayCopyServerInfo",           "libAirPlay.so", "libAirPlay.so"),
 )
