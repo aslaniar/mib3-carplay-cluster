@@ -69,6 +69,23 @@ S=$RAM/pathb_conn.state
 C=$RAM/pathb_sender.ctl
 H=$RAM/port_held
 O=$RAM/order.log
+SOCK=$RAM/mib3cluster.sock
+# Optionally bind a real 0700 Unix socket to verify SOCK_READY reset on restart
+if [ "${FAKE_MAKE_SOCK:-0}" = "1" ]; then
+  python3 - "$SOCK" <<'PY' &
+import os, socket, sys, time
+p = sys.argv[1]
+try: os.unlink(p)
+except OSError: pass
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(p)
+os.chmod(p, 0o700)
+s.listen(1)
+time.sleep(30)
+PY
+  _sockpid=$!
+  trap 'kill $_sockpid 2>/dev/null; exit 0' INT TERM HUP EXIT
+fi
 conn=1; ready=1; bound=0; last=""
 if [ -n "${FAKE_BOUND:-}" ]; then bound=$FAKE_BOUND; echo us >"$H"; fi
 while :; do
@@ -87,7 +104,7 @@ while :; do
     esac
   fi
   printf 'conn=%s ready=%s bound=%s au=42 out=42 ms=0 seq=1\n' \
-         "$conn" "$ready" "$bound" >"$S"
+         "$conn" "$ready" "$bound" >"$S.tmp.$$" && mv -f "$S.tmp.$$" "$S"
   sleep 0.1
 done
 FAKE
@@ -95,6 +112,7 @@ chmod +x "$TMP/fake_sender.sh"
 
 cat >"$TMP/park.sh" <<'PARK'
 #!/bin/sh
+printf 'sport=%s w=%s h=%s\n' "${MIB3_DLV_SPORT:-}" "${MIB3_DLV_W:-}" "${MIB3_DLV_H:-}" >"$PATHB_RAM/park.env"
 sleep "${PARK_MS:-0.2}"
 echo park >>"$PATHB_RAM/order.log"
 [ "${PARK_KEEP_PORT:-0}" = "1" ] || rm -f "$PATHB_RAM/port_held"
@@ -104,9 +122,7 @@ chmod +x "$TMP/park.sh"
 
 cat >"$TMP/back.sh" <<'BACK'
 #!/bin/sh
-# The fail flag is a FILE, not an env var: the daemon's environment is fixed at
-# exec, so a test that wants to change the RSI's behaviour mid-run must not use
-# an exported variable.
+printf 'sport=%s w=%s h=%s\n' "${MIB3_DLV_SPORT:-}" "${MIB3_DLV_W:-}" "${MIB3_DLV_H:-}" >"$PATHB_RAM/back.env"
 if [ -f "$PATHB_RAM/back_fail" ]; then
   echo "back-failed" >>"$PATHB_RAM/order.log"
   exit 1
@@ -135,10 +151,13 @@ reset_all(){
   [ -f "$TMP/pathb_sender.pid" ] && kill "$(cat "$TMP/pathb_sender.pid")" 2>/dev/null
   pkill -f "$TMP/fake_sender.sh" 2>/dev/null
   sleep 0.2
+  rm -rf "$TMP/pathb_daemon.lock"
   rm -f "$TMP"/pathb_sender.pid "$TMP"/pathb_conn.state "$TMP"/pathb_sender.ctl \
         "$TMP"/pathb_daemon.state "$TMP"/pathb_daemon.log "$TMP"/pathb_daemon.cmd \
         "$TMP"/pathb_daemon.pause "$TMP"/pathb_daemon.pid "$TMP"/order.log \
-        "$TMP"/port_held "$TMP"/pathb_event.lines "$TMP"/back_fail
+        "$TMP"/port_held "$TMP"/pathb_event.lines "$TMP"/back_fail \
+        "$TMP"/park.env "$TMP"/back.env "$TMP"/pathb_sport "$TMP"/mib3cluster.sock \
+        "$TMP"/pathb_sender.log "$TMP"/pathb_deliver.log
 }
 dstart(){ nohup sh "$DAEMON" run >"$TMP/daemon.stdout" 2>&1 & sleep 0.8; }
 dstate(){ sed -n 's/^state=\([A-Z]*\).*/\1/p' "$TMP/pathb_daemon.state" 2>/dev/null; }
@@ -365,6 +384,101 @@ _out=$(PATHB_RAM="$TMP" sh "$CLI" status 2>&1)
 chk d13_cli_runs "$( printf '%s' "$_out" | grep -q 'Path B' && echo 1 || echo 0 )" "CLI printed a report"
 chk d13_cli_shows_state "$( printf '%s' "$_out" | grep -q 'ACTIVE' && echo 1 || echo 0 )" "CLI shows ACTIVE"
 chk d13_cli_shows_ours "$( printf '%s' "$_out" | grep -q 'OURS' && echo 1 || echo 0 )" "CLI says the cluster is ours"
+reset_all
+
+echo
+echo "############ D18: dynamic non-42989 MS-S port + cluster dims forwarded ############"
+_saved_port=$PATHB_PORT
+export PATHB_PORT=43102
+printf 'mss\n' >"$TMP/port_held"
+dstart
+take_active >/dev/null 2>&1
+chk d18_active_non42989 "$( [ "$(dstate)" = "ACTIVE" ] && [ "$(dfield bound)" = "43102" ] && echo 1 || echo 0 )" "ACTIVE on udp/43102"
+chk d18_park_got_port "$( grep -q 'sport=43102 w=1280 h=480' "$TMP/park.env" 2>/dev/null && echo 1 || echo 0 )" "park received sport=43102 w=1280 h=480"
+ev session_finalized
+wait_state IDLE 5000 >/dev/null 2>&1
+chk d18_back_got_port "$( grep -q 'sport=43102 w=1280 h=480' "$TMP/back.env" 2>/dev/null && echo 1 || echo 0 )" "back received sport=43102 w=1280 h=480"
+export PATHB_PORT=$_saved_port
+reset_all
+
+echo
+echo "############ D19: session_started while paused -> pathbctl resume takes over ############"
+: >"$TMP/pathb_daemon.pause"
+dstart
+ev session_started
+sleep 0.6
+chk d19_stays_idle_paused "$( [ "$(dstate)" = "IDLE" ] && echo 1 || echo 0 )" "IDLE while paused"
+PATHB_RAM="$TMP" sh "$CLI" resume >/dev/null 2>&1
+if wait_state ACTIVE 5000; then chk d19_resumes_without_new_event 1 "ACTIVE on pathbctl resume alone"; else chk d19_resumes_without_new_event 0 "$(dstate)"; fi
+reset_all
+
+echo
+echo "############ D20: cold-boot session_started BEFORE port discovery ############"
+unset PATHB_PORT
+export PATHB_DISC_MS=250
+dstart
+ev session_started
+sleep 0.5
+chk d20_waits_for_port "$( [ "$(dstate)" = "IDLE" ] && echo 1 || echo 0 )" "stays IDLE while port unknown"
+printf '43210\n' >"$TMP/pathb_sport"
+if wait_state ACTIVE 5000; then chk d20_arms_when_port_arrives 1 "ACTIVE on udp/43210 once discovered"; else chk d20_arms_when_port_arrives 0 "$(dstate)"; fi
+chk d20_bound_43210 "$( [ "$(dfield bound)" = "43210" ] && echo 1 || echo 0 )" "bound=43210"
+export PATHB_PORT=$_saved_port
+unset PATHB_DISC_MS
+reset_all
+
+echo
+echo "############ D21: sender restart re-chmods recreated Unix socket (SOCK_READY=0) ############"
+export FAKE_MAKE_SOCK=1
+dstart
+_i=0; while [ "$_i" -lt 40 ] && [ ! -S "$TMP/mib3cluster.sock" ]; do sleep 0.05; _i=$((_i+1)); done
+sleep 0.3
+_m1=$(stat -f '%Lp' "$TMP/mib3cluster.sock" 2>/dev/null || stat -c '%a' "$TMP/mib3cluster.sock" 2>/dev/null)
+chk d21_initial_sock_777 "$( [ "$_m1" = "777" ] && echo 1 || echo 0 )" "initial socket chmod 777 (got $_m1)"
+_sp1=$(cat "$TMP/pathb_sender.pid" 2>/dev/null)
+kill -9 "$_sp1" 2>/dev/null
+rm -f "$TMP/mib3cluster.sock"
+_i=0; while [ "$_i" -lt 60 ]; do
+  _sp2=$(cat "$TMP/pathb_sender.pid" 2>/dev/null)
+  [ -n "${_sp2:-}" ] && [ "$_sp2" != "$_sp1" ] && [ -S "$TMP/mib3cluster.sock" ] && break
+  sleep 0.05; _i=$((_i+1))
+done
+sleep 0.4
+_m2=$(stat -f '%Lp' "$TMP/mib3cluster.sock" 2>/dev/null || stat -c '%a' "$TMP/mib3cluster.sock" 2>/dev/null)
+chk d21_restarted_sock_777 "$( [ "$_m2" = "777" ] && echo 1 || echo 0 )" "restarted sender socket chmod 777 (got $_m2)"
+unset FAKE_MAKE_SOCK
+reset_all
+
+echo
+echo "############ D22: simultaneous started+finalized in one batch is a clean no-op ############"
+dstart
+printf 'session_started\nsession_finalized\n' >>"$TMP/pathb_event.lines"
+sleep 0.8
+chk d22_no_park "$( [ -z "$(first_line park "$TMP/order.log")" ] && echo 1 || echo 0 )" "no wasted park"
+chk d22_no_bind "$( [ -z "$(first_line bind "$TMP/order.log")" ] && echo 1 || echo 0 )" "no wasted bind"
+chk d22_stays_idle "$( [ "$(dstate)" = "IDLE" ] && echo 1 || echo 0 )" "IDLE"
+reset_all
+
+echo
+echo "############ D23: hung park subshell is killed on takeover deadline ############"
+export PARK_MS=20 PARK_KEEP_PORT=1 PATHB_TAKEOVER_MS=700
+printf 'mss\n' >"$TMP/port_held"
+dstart
+_t0=$(date +%s)
+ev session_started
+sleep 1.6
+_t1=$(date +%s)
+chk d23_bounded_fail "$( [ $(( _t1 - _t0 )) -lt 8 ] && [ "$(dstate)" = "IDLE" ] && echo 1 || echo 0 )" "returned to IDLE without hanging 20s"
+unset PARK_MS PARK_KEEP_PORT
+export PATHB_TAKEOVER_MS=4000
+reset_all
+
+echo
+echo "############ D24: supporting scripts syntax + opt-in oracle default ############"
+sh -n "$KIT/deliver_ctl.sh" 2>/dev/null && chk d24_deliver_syntax 1 "deliver_ctl.sh sh -n" || chk d24_deliver_syntax 0 "syntax error"
+sh -n "$KIT/wheel_zoom.sh" 2>/dev/null && chk d24_wheel_syntax 1 "wheel_zoom.sh sh -n" || chk d24_wheel_syntax 0 "syntax error"
+dstart
+chk d24_oracle_off_default "$( has x 'oracle=0' "$TMP/pathb_daemon.log" )" "oracle=0 by default (no 8 MB/min log hose)"
 reset_all
 
 echo

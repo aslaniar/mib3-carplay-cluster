@@ -1,5 +1,7 @@
 # build output from the benches (regenerated; never committed)
 tests/build/
+src/hmi/build/
+installer/dist/
 
 # the injection-proof library src/inject/build_proof.sh produces
 src/inject/libinjectproof.so

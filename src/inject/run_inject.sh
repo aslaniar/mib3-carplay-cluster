@@ -29,7 +29,7 @@ STICK="$(cd "$(dirname "$0")" && pwd)"
 # `bash tests/run_ppid.sh` must pass with 0 failures.
 # The fence exists because a stale shim on this unit looks healthy from every
 # counter, so an md5 mismatch aborts before anything is persisted.
-WANT_MD5=2e0f37674338ee5ad2d1b1906b65cab0
+WANT_MD5=c95d43f4664874789aaa4e7c2afa10ea
 # DELIBERATE VALIDATION ESCAPE: set MIB3_SHIP_NEW_MD5=<md5> to inject a build
 # that has not run on the car yet.  It must be stated, never implied.
 if [ -n "${MIB3_SHIP_NEW_MD5:-}" ]; then
@@ -60,6 +60,16 @@ rm -f /tmp/mib3shim.log
 echo "carplay::app common::bin rwx" > /smack/load2 2>/dev/null
 echo "carplay::app _ rwx" > /smack/load2 2>/dev/null
 
+# Serialize ptrace access to carplay so two scripts can never collide
+PTRACE_LOCK=/dev/shm/mib3_ptrace.lock
+_lw=0
+while ! mkdir "$PTRACE_LOCK" 2>/dev/null; do
+  _lw=$((_lw + 1))
+  [ "$_lw" -lt 30 ] || { rmdir "$PTRACE_LOCK" 2>/dev/null || true; break; }
+  sleep 1
+done
+trap 'rmdir "$PTRACE_LOCK" 2>/dev/null || true' EXIT
+
 # 1) dlopen the shim INTO the live process (only if it is not already mapped).
 if grep -q mib3shim /proc/$CP/maps; then
   echo "[i] the shim is already mapped -- skipping dlopen (re-injection)"
@@ -72,6 +82,7 @@ fi
 # 2) patch the call slots, and VERIFY each one reads back.
 echo "[*] installing seams into pid $CP (patch + verify)"
 /usr/bin/python "$STICK/inject_shim.py" "$CP" /dev/shm/mib3shim.so "$WANT_MD5" || fail "seam install failed"
+rmdir "$PTRACE_LOCK" 2>/dev/null || true
 
 echo
 echo "[*] verify"

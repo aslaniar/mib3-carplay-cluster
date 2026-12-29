@@ -28,7 +28,7 @@ REPO="$(cd "$HERE/.." && pwd)"
 SHIMDIR="$REPO/src/shim"
 TOOLS="$REPO/tools"
 KIT="$REPO/src/control"
-SRC="$REPO/src/sender/mib3clusterstream.c"
+SRCS=("$REPO"/src/sender/*.c)
 ROOT="$REPO/R8830L_ROOTFS"
 FIX="$REPO/tests/fixtures/pathb_base.264"
 OUT="${PATHB_OUT:-$REPO/tests/build}"
@@ -56,7 +56,7 @@ NAT="$OUT/mib3clusterstream.native"
 UNIT="$OUT/mib3clusterstream.unit"
 
 echo "############ T1: native build (-Wall -Wextra) ############"
-if $CC -O2 -Wall -Wextra -o "$NAT" "$SRC" 2>"$OUT/build.log"; then
+if $CC -O2 -Wall -Wextra -o "$NAT" "${SRCS[@]}" 2>"$OUT/build.log"; then
   if [ -s "$OUT/build.log" ]; then
     no native_build_clean "no warnings" "$(head -2 "$OUT/build.log" | tr '\n' ' ')"
   else ok native_build_clean "no warnings"; fi
@@ -71,7 +71,7 @@ if [ ! -d "$ROOT" ]; then
 elif "$LLVMCC" --target=aarch64-linux-gnu -DMIB3_UNIT_AARCH64 -O2 -nostdlib -fPIE \
         -fuse-ld="$LLD" -pie -Wl,-e,_start \
         -Wl,--dynamic-linker,/lib64/ld-linux-aarch64.so.1 \
-        -o "$UNIT" "$SRC" "$ROOT/lib64/libc.so.6" 2>"$OUT/unitbuild.log"; then
+        -o "$UNIT" "${SRCS[@]}" "$ROOT/lib64/libc.so.6" 2>"$OUT/unitbuild.log"; then
   GVER="$("$READELF" -V "$UNIT" | grep -oE 'GLIBC_[0-9.]+' | sort -u | tail -1)"
   case "$GVER" in GLIBC_2.1[0-9]|GLIBC_2.2[0-3]) ok unit_build_glibc "<=2.23" ;; *) no unit_build_glibc "<=2.23" "$GVER" ;; esac
 else

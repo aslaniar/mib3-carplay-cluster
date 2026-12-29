@@ -28,9 +28,13 @@ else
 fi
 echo "linking against: $LIBC  $LIBDL"
 
+SRCS="shim_log.c shim_config.c shim_cf.c shim_advert.c shim_commands.c \
+      shim_control.c shim_delivery.c shim_crypto.c shim_receiver.c \
+      shim_events.c shim_navtext_glue.c mib3navtext.c mib3ppid.c"
+
 $CC --target=aarch64-linux-gnu -O2 -fPIC -fvisibility=default -nostdlib \
-    -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-unused-but-set-variable \
-    --ld-path="$LLD" -shared -o "$BIN/mib3shim.so" mib3shim.c mib3navtext.c mib3ppid.c "$LIBC" "$LIBDL"
+    -fno-builtin-calloc -Wall -Wextra -Wno-unused-parameter \
+    --ld-path="$LLD" -shared -o "$BIN/mib3shim.so" $SRCS "$LIBC" "$LIBDL"
 echo "built $BIN/mib3shim.so ($(wc -c < "$BIN/mib3shim.so") bytes)"
 
 ABI_REPO="$REPO"; . "$REPO/tools/abi_check.sh"
@@ -67,6 +71,11 @@ if $READELF --dyn-syms "$BIN/mib3shim.so" | grep -q "__clear_cache"; then
   echo "REFUSING: __builtin___clear_cache emitted a libcall (__clear_cache)"; exit 1
 fi
 echo "icache flush is inline: ok"
+
+if $READELF --dyn-syms "$BIN/mib3shim.so" | grep -q " setenv@"; then
+  echo "REFUSING: mib3shim.so imports thread-unsafe setenv()"; exit 1
+fi
+echo "zero setenv imports: ok"
 
 _g=$(MD5SUM "$BIN/mib3shim.so"); _p="$(sed -n 's/^SHIM_PIN=//p' "$REPO/up.sh" | head -n1)"
 if [ "$_g" = "$_p" ]; then echo "pin: $_g  matches up.sh"; else echo "pin: $_g  up.sh pins $_p"; fi

@@ -141,13 +141,13 @@ chk P9c_daemon_knob "$(grep -q 'MIB3_SHIM_PPID=on' "$KIT/pathb_daemon.sh" && ech
 chk P9d_up_sh_pin "$(grep -q "${MD5A:-zzz}" "$REPO/up.sh" && echo 1 || echo 0)" "up.sh pins this build"
 chk P9e_inject_pin "$(grep -q "${MD5A:-zzz}" "$REPO/src/inject/run_inject.sh" && echo 1 || echo 0)" "run_inject.sh pins this build"
 chk P9f_push_pin "$(grep -q "${MD5A:-zzz}" "$KIT/push_kit.sh" && echo 1 || echo 0)" "push_kit.sh pins this build"
-chk P9g_seam_arming "$(grep -q 'resolve_all_symbols();' "$SHIMDIR/mib3shim.c" && \
-                     [ "$(grep -c 'ensure_ppid_state();' "$SHIMDIR/mib3shim.c")" -ge 3 ] && echo 1 || echo 0)" \
-    "all three seams arm the patch after symbol resolution"
+chk P9g_seam_arming "$(grep -rq 'resolve_all_symbols();' "$SHIMDIR"/shim_*.c && \
+                     [ "$(grep -h -c 'shim_ensure_ppid();' "$SHIMDIR"/shim_*.c | awk '{s+=$1} END{print s+0}')" -ge 4 ] && echo 1 || echo 0)" \
+    "all four seams arm the patch after symbol resolution"
 
 echo
 echo "############ P10: the control inbox matches a PREFIX ############"
-chk P10_prefix_dispatch "$(grep -q 'token_equals(text + 1, 3, "pid")' "$SHIMDIR/mib3shim.c" && echo 1 || echo 0)" \
+chk P10_prefix_dispatch "$(grep -q 'token_equals(text + 1, 3, "pid")' "$SHIMDIR/shim_control.c" && echo 1 || echo 0)" \
     "'ppid off' (8 chars) dispatches -- a whole-line match would drop it"
 
 echo

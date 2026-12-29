@@ -37,7 +37,8 @@ ok(){ echo "PBENCH $1 exp=$2 got=$2 PASS"; P=$((P+1)); }
 no(){ echo "PBENCH $1 exp=$2 got=$3 FAIL"; F=$((F+1)); }
 
 echo "############ T1: native build ############"
-if cc -O2 -Wall -Wextra -o "$OUT/mib3clusterstream.native" "$REPO/src/sender/mib3clusterstream.c" 2>"$OUT/native.build.log"; then
+SRCS=("$REPO"/src/sender/*.c)
+if cc -O2 -Wall -Wextra -o "$OUT/mib3clusterstream.native" "${SRCS[@]}" 2>"$OUT/native.build.log"; then
   ok native_build OK
 else
   no native_build OK "$(tail -1 "$OUT/native.build.log")"
@@ -48,7 +49,7 @@ echo; echo "############ T2: unit build (aarch64 + unit glibc) ############"
 if "$CC" --target=aarch64-linux-gnu -DMIB3_UNIT_AARCH64 -O2 -nostdlib -fPIE \
         -fuse-ld="$LLD" -pie -Wl,-e,_start \
         -Wl,--dynamic-linker,/lib64/ld-linux-aarch64.so.1 \
-        -o "$OUT/mib3clusterstream.unit" "$REPO/src/sender/mib3clusterstream.c" "$LIBC" \
+        -o "$OUT/mib3clusterstream.unit" "${SRCS[@]}" "$LIBC" \
         2>"$OUT/unit.build.log"; then
   ARCH="$("$READELF" -h "$OUT/mib3clusterstream.unit" | awk '/Machine/{print $2}')"
   NEED="$("$READELF" -d "$OUT/mib3clusterstream.unit" | awk '/NEEDED/{print $NF}' | tr -d '[]' | head -1)"

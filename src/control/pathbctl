@@ -1,23 +1,18 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # ============================================================================
-# pathbctl -- the operator's interface to the Path B daemon (2026-11-02).
+# pathbctl -- the operator's interface to the Path B daemon.
 #
-# DESIGN RULE, INHERITED FROM THE REFERENCE: this is NOT in the control path.
-# It reads the daemon's state file and writes marker files.  It never talks to
-# the RSI, never touches the sender, never parses a log to decide anything.
-# If the daemon is dead, `pathbctl status` says so and nothing else happens.
+# DESIGN RULE: this is NOT in the control path. It reads the daemon's state
+# file and writes atomic command/marker files. It never talks to the RSI,
+# never touches the sender, and never parses a log to decide anything.
 #
 #   pathbctl status            what the daemon is doing, and why
 #   pathbctl log [n]           the last n decision lines (default 20)
 #   pathbctl pause             do not take the cluster over (survives sessions)
-#   pathbctl resume            allow it again
+#   pathbctl resume            allow it again (and re-take if session active)
 #   pathbctl release           hand the cluster back NOW (one-shot, safe)
-#   pathbctl start | stop      the daemon itself (boot starts it for you)
-#
-# There is deliberately no `up`: taking the cluster is the daemon's decision,
-# triggered by the phone actually streaming pictures, and there is no operator
-# action that can make that true.
+#   pathbctl start | stop | restart
 # ============================================================================
 set -u
 
@@ -31,11 +26,12 @@ PAUSEF=$RAM/pathb_daemon.pause
 DAEMON=$HERE/pathb_daemon.sh
 [ -f "$DAEMON" ] || DAEMON=/tmp/kit/pathb_daemon.sh
 
-# Same clock as the daemon: /proc/uptime (10 ms, no fork) then perl then date.
+# Zero-fork monotonic ms on Linux (/proc/uptime via shell builtin read).
 now_ms(){
   _uf=${MIB3_DLV_UPTIME:-/proc/uptime}
   if [ -r "$_uf" ]; then
-    _u=$(cut -d' ' -f1 "$_uf" 2>/dev/null)
+    _u=""; _rest=""
+    read -r _u _rest <"$_uf" 2>/dev/null || _u=""
     _s=${_u%%.*}; case "$_s" in ''|*[!0-9]*) _s=0 ;; esac
     case "$_u" in *.*) _f=${_u#*.} ;; *) _f="" ;; esac
     _f=${_f}000; _f=${_f%"${_f#???}"}; _f=${_f#0}; _f=${_f#0}; _f=${_f#0}
@@ -60,12 +56,33 @@ dur(){  # ms -> "1.8s" | "2m14s" | "1h02m"
   fi
 }
 
+# Verify the PID is live AND (when /proc is readable) is actually our daemon,
+# never a recycled unrelated PID.
 alive(){
-  _p=$(cat "$PIDF" 2>/dev/null)
+  [ -r "$PIDF" ] || return 1
+  _p=""; read -r _p <"$PIDF" 2>/dev/null || return 1
   case "${_p:-}" in ''|*[!0-9]*) return 1 ;; esac
   kill -0 "$_p" 2>/dev/null || return 1
+  if [ -r "/proc/$_p/cmdline" ]; then
+    _cmd=$(tr '\0' ' ' <"/proc/$_p/cmdline" 2>/dev/null)
+    case "$_cmd" in
+      *pathb_daemon*) ;;
+      *) return 1 ;;
+    esac
+  elif [ -r "/proc/$_p/comm" ]; then
+    _c=""; read -r _c <"/proc/$_p/comm" 2>/dev/null || _c=""
+    case "$_c" in
+      sh|ash|dash|bash|busybox|pathb_daemon*) ;;
+      *) return 1 ;;
+    esac
+  fi
   printf '%s' "$_p"
   return 0
+}
+
+send_cmd(){
+  _tmp="$CMDF.tmp.$$"
+  printf '%s\n' "$1" >"$_tmp" 2>/dev/null && mv -f "$_tmp" "$CMDF" 2>/dev/null
 }
 
 read_state(){
@@ -75,18 +92,18 @@ read_state(){
   _l=""; read -r _l <"$STATE" 2>/dev/null || true
   for _kv in $_l; do
     case "$_kv" in
-      state=*)     S_STATE=${_kv#state=} ;;
-      since_ms=*)  S_SINCE=${_kv#since_ms=} ;;
-      started_ms=*)S_STARTED=${_kv#started_ms=} ;;
-      reason=*)    S_REASON=${_kv#reason=} ;;
-      port=*)      S_PORT=${_kv#port=} ;;
-      bound=*)     S_BOUND=${_kv#bound=} ;;
-      conn=*)      S_CONN=${_kv#conn=} ;;
-      ready=*)     S_READY=${_kv#ready=} ;;
-      au=*)        S_AU=${_kv#au=} ;;
-      out=*)       S_OUT=${_kv#out=} ;;
-      paused=*)    S_PAUSED=${_kv#paused=} ;;
-      sender=*)    S_SENDER=${_kv#sender=} ;;
+      state=*)      S_STATE=${_kv#state=} ;;
+      since_ms=*)   S_SINCE=${_kv#since_ms=} ;;
+      started_ms=*) S_STARTED=${_kv#started_ms=} ;;
+      reason=*)     S_REASON=${_kv#reason=} ;;
+      port=*)       S_PORT=${_kv#port=} ;;
+      bound=*)      S_BOUND=${_kv#bound=} ;;
+      conn=*)       S_CONN=${_kv#conn=} ;;
+      ready=*)      S_READY=${_kv#ready=} ;;
+      au=*)         S_AU=${_kv#au=} ;;
+      out=*)        S_OUT=${_kv#out=} ;;
+      paused=*)     S_PAUSED=${_kv#paused=} ;;
+      sender=*)     S_SENDER=${_kv#sender=} ;;
     esac
   done
   return 0
@@ -146,6 +163,9 @@ case "${1:-status}" in
 
   resume)
     rm -f "$PAUSEF"
+    if alive >/dev/null; then
+      send_cmd resume
+    fi
     echo "pathbctl: resumed"
     ;;
 
@@ -154,7 +174,7 @@ case "${1:-status}" in
       echo "pathbctl: the daemon is not running -- nothing owns the cluster to release"
       exit 1
     fi
-    printf 'release\n' >"$CMDF"
+    send_cmd release
     echo "pathbctl: asked the daemon to hand the cluster back (it unbinds, proves"
     echo "          the port is free, then restores the car's map)"
     ;;
@@ -165,8 +185,8 @@ case "${1:-status}" in
     nohup sh "$DAEMON" run >/dev/null 2>&1 &
     _i=0
     while [ "$_i" -lt 25 ]; do
-      sleep 0.2 2>/dev/null || sleep 1
-      if alive >/dev/null; then echo "pathbctl: started (pid $(cat "$PIDF"))"; exit 0; fi
+      usleep 200000 2>/dev/null || sleep 0.2 2>/dev/null || sleep 1
+      if _p=$(alive); then echo "pathbctl: started (pid $_p)"; exit 0; fi
       _i=$((_i+1))
     done
     echo "pathbctl: did not come up -- see $LOG"
@@ -178,17 +198,21 @@ case "${1:-status}" in
     kill "$_p" 2>/dev/null
     _i=0
     while [ "$_i" -lt 60 ]; do
-      kill -0 "$_p" 2>/dev/null || { echo "pathbctl: stopped"; exit 0; }
-      sleep 0.1 2>/dev/null || sleep 1
+      kill -0 "$_p" 2>/dev/null || { rm -f "$PIDF"; echo "pathbctl: stopped"; exit 0; }
+      usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || sleep 1
       _i=$((_i+1))
     done
-    kill -9 "$_p" 2>/dev/null
-    echo "pathbctl: killed (it did not stop in 6s) -- run 'pathbctl status'"
+    if kill -0 "$_p" 2>/dev/null; then
+      kill -9 "$_p" 2>/dev/null
+      rm -f "$PIDF"
+      echo "pathbctl: killed (it did not stop in 6s) -- run 'pathbctl status'"
+    else
+      rm -f "$PIDF"
+      echo "pathbctl: stopped"
+    fi
     ;;
 
   restart)
-    # `sh "$0"`, never `"$0"`: push_kit stages this file 0644, so the exec bit is
-    # not guaranteed (measured on the car 2026-11-02: Permission denied).
     sh "$0" stop >/dev/null 2>&1
     sh "$0" start
     ;;

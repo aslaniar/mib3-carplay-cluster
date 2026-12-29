@@ -29,7 +29,7 @@ SENDER="${1:-}"
 mkdir -p "$OUT"
 if [ -z "$SENDER" ]; then
   SENDER="$OUT/sender"
-  cc -O2 -o "$SENDER" "$REPO/src/sender/mib3clusterstream.c" || {
+  cc -O2 -Wall -Wextra -o "$SENDER" "$REPO"/src/sender/*.c || {
     echo "wire-shape: build failed"; exit 1; }
 fi
 

@@ -35,21 +35,28 @@ else
 fi
 ABI_REPO="$REPO"; . "$REPO/tools/abi_check.sh"
 
-# The link line is part of the pin: mib3wheel needs libdl, the sender does not.
-build() { # build <source> <output> [extra-libs...]
-  _src=$1 _out=$2; shift 2
-  [ -f "$_src" ] || { echo "  !! $_src missing -- refusing to skip $_out"; exit 1; }
-  $CC --target=aarch64-linux-gnu -DMIB3_UNIT_AARCH64 -O2 -nostdlib -fPIE \
-      --ld-path="$LLD" -pie -Wl,-e,_start -o "$_out" "$_src" "$LIBC" "$@"
+# Neither tool needs libdl -- both link libc.so.6 only.
+build_one() { # build_one <output> <lib-args...> -- <sources...>
+  _out=$1; shift
+  _libs=""
+  while [ $# -gt 0 ] && [ "$1" != "--" ]; do _libs="$_libs $1"; shift; done
+  [ "$1" = "--" ] && shift
+  [ $# -gt 0 ] || { echo "  !! no sources for $_out"; exit 1; }
+  for _s in "$@"; do
+    [ -f "$_s" ] || { echo "  !! $_s missing -- refusing to skip $_out"; exit 1; }
+  done
+  # shellcheck disable=SC2086
+  $CC --target=aarch64-linux-gnu -DMIB3_UNIT_AARCH64 -O2 -Wall -Wextra -nostdlib -fPIE \
+      --ld-path="$LLD" -pie -Wl,-e,_start -o "$_out" "$@" "$LIBC" $_libs
   echo "  -> $_out ($(wc -c < "$_out") bytes)"
 }
 
-build "$REPO/src/wheel/mib3wheel.c"          "$BIN/mib3wheel"         "$LIBDL"
-build "$REPO/src/sender/mib3clusterstream.c" "$BIN/mib3clusterstream"
+build_one "$BIN/mib3wheel"                   -- "$REPO/src/wheel/mib3wheel.c"
+build_one "$BIN/mib3clusterstream"          -- "$REPO"/src/sender/*.c
 
 echo
 echo "--- ABI the car must satisfy ---"
-abi_check "$BIN/mib3wheel"         libc.so.6 libdl.so.2
+abi_check "$BIN/mib3wheel"         libc.so.6
 abi_check "$BIN/mib3clusterstream" libc.so.6
 
 echo

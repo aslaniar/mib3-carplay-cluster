@@ -95,6 +95,10 @@ typedef unsigned long pp_u64;
  * (tests/test_ppid.c). */
 #if !defined(MIB3PPID_HOST)
 extern char *getenv(const char *name);
+extern void *dlsym(void *handle, const char *symbol);
+extern int   open(const char *path, int flags, ...);
+extern long  read(int fd, void *buf, unsigned long count);
+extern int   close(int fd);
 #endif
 
 #define PP_TARGET_LEN 16
@@ -133,13 +137,19 @@ static const pp_u8 pp_instruction_patched[4] = { 0x02,0x02,0x80,0x52 };
 /* ---- host-provided plumbing ---------------------------------------------- */
 typedef void (*pp_log_fn)(const char *msg);
 typedef int  (*pp_mprotect_fn)(void *address, unsigned long length, int protection);
+typedef int  (*pp_cfg_get_fn)(const char *key, char *outBuf, unsigned long outCap);
+typedef int  (*pp_cfg_set_fn)(const char *key, const char *value);
 
 static pp_log_fn       g_log;
-static pp_mprotect_fn g_mprotect;
+static pp_mprotect_fn  g_mprotect;
+static pp_cfg_get_fn   g_cfg_get;
+static pp_cfg_set_fn   g_cfg_set;
 static unsigned long   g_page_size;
-static int g_data_prot;            /* what a .rodata page is restored to (R) */
+static int g_data_prot;            /* what a .rodata page is restored to (R or R|X) */
 static int g_text_prot;            /* what a .text page is restored to (R|X) */
 static volatile int    g_ready;
+static int             g_ensure_installed;
+static int             g_base_lookup_failed;
 
 static void *g_base;               /* the carplay executable's PIE load base */
 static char  g_applied[PP_TARGET_LEN + 1];   /* the value in memory, "" = stock */
@@ -281,10 +291,24 @@ static void pp_report_raw(const char *knobWord)
   pp_log(ln);
 }
 
+static int pp_read_knob_raw(char *outBuf, unsigned long outCap)
+{
+  if (!outBuf || outCap == 0) return 0;
+  outBuf[0] = 0;
+  if (g_cfg_get) return g_cfg_get("MIB3_SHIM_PPID", outBuf, outCap);
+  {
+    const char *raw = getenv("MIB3_SHIM_PPID");
+    if (!raw) return 0;
+    pp_copy(outBuf, raw, (int)outCap);
+    return 1;
+  }
+}
+
 void mib3_ppid_report(void)
 {
-  char *raw = getenv("MIB3_SHIM_PPID");
-  pp_report_raw((raw && raw[0]) ? raw : "(unset)");
+  char raw[32];
+  int has = pp_read_knob_raw(raw, sizeof(raw));
+  pp_report_raw((has && raw[0]) ? raw : "(unset)");
 }
 
 /* ==========================================================================
@@ -543,8 +567,9 @@ static int pp_write(const char *target /* NULL -> restore the originals */)
   g_transitions++;
   __sync_lock_release(&g_writing);
 
-  { char *raw = getenv("MIB3_SHIM_PPID");
-    pp_report_raw((raw && raw[0]) ? raw : "(unset)"); }
+  { char raw[32];
+    int has = pp_read_knob_raw(raw, sizeof(raw));
+    pp_report_raw((has && raw[0]) ? raw : "(unset)"); }
   return rc;
 }
 
@@ -582,13 +607,16 @@ int mib3_ppid_restore(void)
 int mib3_ppid_reconcile(void)
 {
   char target[PP_TARGET_LEN + 1];
-  char *raw;
+  char rawBuf[32];
+  const char *raw;
+  int hasRaw;
   int mode;
 
   if (!g_ready) return PP_ERR_UNINSTALLED;
   if (!g_base) return PP_ERR_NO_BASE;
 
-  raw = getenv("MIB3_SHIM_PPID");
+  hasRaw = pp_read_knob_raw(rawBuf, sizeof(rawBuf));
+  raw = hasRaw ? rawBuf : 0;
   mode = mib3_ppid_knob(raw, target);
   if (!g_armed_reported){
     /* once per process: the state is visible in the log even when the knob
@@ -612,4 +640,317 @@ int mib3_ppid_reconcile(void)
   if (mode == PP_KNOB_OFF) return mib3_ppid_restore();
   if (pp_eq(target, g_applied)) return 0;  /* nothing to do */
   return pp_write(target);
+}
+
+/* ==========================================================================
+ * Dynamic runtime plumbing (extracted from mib3shim.c section 21).
+ *
+ * Discovers the running executable path via readlink("/proc/self/exe") (zero
+ * hardcoded /lge/app_rw/... path), reads the load base and actual segment
+ * permissions from /proc/self/maps, and queries the kernel page size
+ * dynamically.  Config reads/writes go through g_cfg_get/g_cfg_set (zero
+ * setenv() calls inside multi-threaded carplay).
+ * ========================================================================*/
+static unsigned long pp_maps_hex(const char *s)
+{
+  unsigned long v = 0;
+  int i = 0;
+  while (s[i]){
+    char c = s[i];
+    int nib;
+    if (c >= '0' && c <= '9')      nib = c - '0';
+    else if (c >= 'a' && c <= 'f') nib = c - 'a' + 10;
+    else if (c >= 'A' && c <= 'F') nib = c - 'A' + 10;
+    else break;
+    v = (v << 4) | (unsigned long)nib;
+    i++;
+  }
+  return v;
+}
+
+static unsigned long pp_maps_end(const char *line)
+{
+  while (*line && *line != '-') line++;
+  if (*line != '-') return 0;
+  return pp_maps_hex(line + 1);
+}
+
+static int pp_maps_prot(const char *line)
+{
+  int prot = 0;
+  while (*line && *line != ' ') line++;
+  if (*line != ' ') return 0;
+  line++;
+  if (line[0] == 'r') prot |= 1;
+  if (line[1] == 'w') prot |= 2;
+  if (line[2] == 'x') prot |= 4;
+  return prot;
+}
+
+static int pp_maps_offset_is_zero(const char *line)
+{
+  int field = 0;
+  unsigned long i = 0;
+  while (field < 2){
+    if (!line[i]) return 0;
+    if (line[i] == ' '){
+      while (line[i] == ' ') i++;
+      field++;
+      continue;
+    }
+    i++;
+  }
+  if (line[i] != '0') return 0;
+  while (line[i] == '0') i++;
+  return line[i] == ' ';
+}
+
+static const char *pp_maps_path(const char *line)
+{
+  int field = 0;
+  unsigned long i = 0;
+  while (field < 5){
+    if (!line[i]) return 0;
+    if (line[i] == ' '){
+      while (line[i] == ' ') i++;
+      field++;
+      continue;
+    }
+    i++;
+  }
+  return line[i] ? (line + i) : 0;
+}
+
+static int pp_path_matches_exe(const char *mappedPath, const char *exePath)
+{
+  unsigned long i = 0;
+  if (!mappedPath || !exePath || !exePath[0]) return 0;
+  while (exePath[i] && mappedPath[i] == exePath[i]) i++;
+  if (exePath[i]) return 0;
+  if (mappedPath[i] == '\0') return 1;
+  return pp_eq(mappedPath + i, " (deleted)");
+}
+
+static int pp_path_looks_like_shared_lib(const char *path)
+{
+  unsigned long i = 0;
+  if (!path) return 1;
+  while (path[i]){
+    if (path[i] == '.' && path[i + 1] == 's' && path[i + 2] == 'o'
+        && (path[i + 3] == '\0' || path[i + 3] == '.' || path[i + 3] == ' '))
+      return 1;
+    i++;
+  }
+  return 0;
+}
+
+static unsigned long pp_detect_page_size(void)
+{
+#if defined(MIB3PPID_HOST)
+  long ps = sysconf(_SC_PAGESIZE);
+  return (ps >= 4096) ? (unsigned long)ps : 4096UL;
+#else
+  typedef int (*getpagesize_fn)(void);
+  getpagesize_fn fn = (getpagesize_fn)dlsym((void *)0, "getpagesize");
+  if (fn){
+    int ps = fn();
+    if (ps >= 4096) return (unsigned long)ps;
+  }
+  return 4096UL;
+#endif
+}
+
+static int pp_detect_exe_path(char *outBuf, unsigned long outCap)
+{
+  long n = -1;
+  if (!outBuf || outCap < 2) return 0;
+  outBuf[0] = 0;
+#if defined(MIB3PPID_HOST)
+  n = (long)readlink("/proc/self/exe", outBuf, outCap - 1);
+#else
+  {
+    typedef long (*readlink_fn)(const char *, char *, unsigned long);
+    readlink_fn fn = (readlink_fn)dlsym((void *)0, "readlink");
+    if (fn) n = fn("/proc/self/exe", outBuf, outCap - 1);
+  }
+#endif
+  if (n <= 0 || (unsigned long)n >= outCap) return 0;
+  outBuf[n] = '\0';
+  /* strip trailing " (deleted)" if the kernel appended it */
+  if (n > 10 && pp_eq(outBuf + n - 10, " (deleted)"))
+    outBuf[n - 10] = '\0';
+  return outBuf[0] == '/';
+}
+
+static int pp_discover_self_layout(unsigned long *baseOut, int *dataProtOut, int *textProtOut)
+{
+  char exePath[256];
+  int haveExe;
+  char line[384];
+  unsigned long lineLen = 0;
+  unsigned long base = 0;
+  int foundBase = 0;
+  int dataProt = 0;
+  int textProt = 0;
+  int fd;
+
+  haveExe = pp_detect_exe_path(exePath, sizeof(exePath));
+
+  /* Pass 1: locate the executable's offset-0 mapping (PIE load base). */
+  fd = open("/proc/self/maps", 0 /* O_RDONLY */);
+  if (fd < 0) return 0;
+  for (;;){
+    char chunk[1024];
+    long got = read(fd, chunk, sizeof(chunk));
+    long i;
+    if (got <= 0) break;
+    for (i = 0; i < got; i++){
+      if (chunk[i] != '\n'){
+        if (lineLen < sizeof(line) - 1) line[lineLen++] = chunk[i];
+        continue;
+      }
+      line[lineLen] = '\0';
+      lineLen = 0;
+      if (!foundBase && pp_maps_offset_is_zero(line)){
+        const char *mpath = pp_maps_path(line);
+        if (haveExe){
+          if (pp_path_matches_exe(mpath, exePath)){
+            base = pp_maps_hex(line);
+            foundBase = 1;
+          }
+        } else if (mpath && mpath[0] == '/' && !pp_path_looks_like_shared_lib(mpath)){
+          int prot = pp_maps_prot(line);
+          if (prot & 4){ /* r-xp executable mapping */
+            base = pp_maps_hex(line);
+            foundBase = 1;
+          }
+        }
+      }
+    }
+  }
+  close(fd);
+  if (!foundBase) return 0;
+
+  /* Pass 2: read the actual segment permissions covering the .rodata and .text
+   * patch sites (handles both merged r-xp LOAD and split r--p / r-xp LOADs). */
+  fd = open("/proc/self/maps", 0 /* O_RDONLY */);
+  if (fd >= 0){
+    unsigned long dataAddr = base + (unsigned long)pp_sites[0].vaddr;
+    unsigned long textAddr = base + (unsigned long)pp_sites[3].vaddr;
+    lineLen = 0;
+    for (;;){
+      char chunk[1024];
+      long got = read(fd, chunk, sizeof(chunk));
+      long i;
+      if (got <= 0) break;
+      for (i = 0; i < got; i++){
+        if (chunk[i] != '\n'){
+          if (lineLen < sizeof(line) - 1) line[lineLen++] = chunk[i];
+          continue;
+        }
+        line[lineLen] = '\0';
+        lineLen = 0;
+        {
+          unsigned long start = pp_maps_hex(line);
+          unsigned long end = pp_maps_end(line);
+          if (dataAddr >= start && dataAddr < end) dataProt = pp_maps_prot(line);
+          if (textAddr >= start && textAddr < end) textProt = pp_maps_prot(line);
+        }
+      }
+    }
+    close(fd);
+  }
+
+  *baseOut = base;
+  if (dataProtOut) *dataProtOut = dataProt ? dataProt : 5;
+  if (textProtOut) *textProtOut = textProt ? textProt : 5;
+  return 1;
+}
+
+void mib3_ppid_ensure(
+    void (*logMessage)(const char *),
+    int (*protectMemory)(void *, unsigned long, int),
+    int (*configGet)(const char *key, char *outBuf, unsigned long outCap),
+    int (*configSet)(const char *key, const char *value))
+{
+  unsigned long base = 0;
+  int dataProt = 5;
+  int textProt = 5;
+
+  if (configGet) g_cfg_get = configGet;
+  if (configSet) g_cfg_set = configSet;
+
+  if (!g_ensure_installed){
+    unsigned long pageSize = pp_detect_page_size();
+    int found = pp_discover_self_layout(&base, &dataProt, &textProt);
+    mib3_ppid_install(logMessage, protectMemory, pageSize, dataProt, textProt);
+    g_ensure_installed = 1;
+    if (found){
+      mib3_ppid_set_base((void *)base);
+    } else {
+      g_base_lookup_failed = 1;
+      pp_log("no /proc/self/maps entry for executable -- the profile patch stays off on this boot");
+      return;
+    }
+  } else if (!mib3_ppid_base_known()){
+    if (g_base_lookup_failed) return;
+    if (!pp_discover_self_layout(&base, &dataProt, &textProt)){
+      g_base_lookup_failed = 1;
+      pp_log("no /proc/self/maps entry for executable -- the profile patch stays off on this boot");
+      return;
+    }
+    g_data_prot = dataProt;
+    g_text_prot = textProt;
+    mib3_ppid_set_base((void *)base);
+  }
+
+  (void)mib3_ppid_reconcile();
+}
+
+void mib3_ppid_handle_command(const char *text, int length)
+{
+  char argument[24];
+  unsigned long argumentLength = 0;
+  unsigned long index = 4;      /* past "ppid" */
+
+  if (!text || length < 4) return;
+  while (index < (unsigned long)length && (text[index] == ' ' || text[index] == '\t'))
+    index++;
+  while (index < (unsigned long)length && argumentLength < sizeof(argument) - 1){
+    if (text[index] == ' ' || text[index] == '\t') break;
+    argument[argumentLength++] = text[index++];
+  }
+  argument[argumentLength] = '\0';
+
+  if (!mib3_ppid_base_known()){
+    g_base_lookup_failed = 0;
+    mib3_ppid_ensure(g_log, g_mprotect, g_cfg_get, g_cfg_set);
+  }
+  if (!mib3_ppid_base_known()){
+    pp_log("command refused: the carplay load base is unknown");
+    return;
+  }
+
+  if (!argument[0]){ mib3_ppid_report(); return; }
+  if (pp_eq(argument, "off") || pp_eq(argument, "0")){
+    if (g_cfg_set) (void)g_cfg_set("MIB3_SHIM_PPID", "off");
+  } else if (pp_eq(argument, "on") || pp_eq(argument, "1")){
+    if (g_cfg_set) (void)g_cfg_set("MIB3_SHIM_PPID", "on");
+  } else {
+    char probe[17];
+    if (mib3_ppid_knob(argument, probe) != PP_KNOB_CUSTOM){
+      char message[96];
+      pp_buf b = { message, (int)sizeof(message), 0 };
+      message[0] = 0;
+      ppb_s(&b, "command refused: expected off, on or 16 hex chars, not: ");
+      ppb_s(&b, argument);
+      pp_log(message);
+      return;
+    }
+    if (g_cfg_set) (void)g_cfg_set("MIB3_SHIM_PPID", argument);
+  }
+
+  g_base_lookup_failed = 0;
+  (void)mib3_ppid_reconcile();
+  pp_log("knob set from the control inbox; the state line follows");
 }

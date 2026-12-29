@@ -81,9 +81,18 @@ NAVID=33          # the car nav engine's own ivi surface (name navi-kombi-render
 # are overridable so the desk bench can point them at a MOCKED /proc (macOS has
 # none), exactly like MIB3_DLV_RSI points the RSI at a mock.
 SPORT="${MIB3_DLV_SPORT:-42989}"            # MS-S's cluster UDP SOURCE port
-UDP6F="${MIB3_DLV_UDP6:-/proc/net/udp6}"   # kernel UDP tables (mock on the desk)
+CLW="${MIB3_DLV_W:-1280}"                   # cluster surface width (passed by daemon)
+CLH="${MIB3_DLV_H:-480}"                    # cluster surface height (passed by daemon)
+UDP6F="${MIB3_DLV_UDP6:-/proc/net/udp6}"    # kernel UDP tables (mock on the desk)
 UDPF="${MIB3_DLV_UDP:-/proc/net/udp}"
-MSSUID="${MIB3_DLV_MSS_UID:-961}"           # sint_sec_display, multi-display.service
+MSSUID="${MIB3_DLV_MSS_UID:-}"              # resolved dynamically from /proc if unset
+if [ -z "$MSSUID" ]; then
+  _mp0=$(pidof multi-screen-server 2>/dev/null | awk '{print $1}')
+  if [ -n "${_mp0:-}" ] && [ -r "/proc/$_mp0/status" ]; then
+    MSSUID=$(awk '/^Uid:/{print $2; exit}' "/proc/$_mp0/status" 2>/dev/null)
+  fi
+  case "${MSSUID:-}" in ''|*[!0-9]*) MSSUID=961 ;; esac
+fi
 SENDPIDF="${MIB3_DLV_SENDER_PIDF:-/dev/shm/pathb_sender.pid}"  # our sender (uid 0)
 OURSUID="${MIB3_DLV_OURS_UID:-}"            # bench convenience: uid -> ours
 FDSMIN="${MIB3_DLV_FDS_MIN:-10}"            # MS-S fd count >= this = streaming
@@ -135,7 +144,8 @@ say() { printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 now_ms() {
   _uf="${MIB3_DLV_UPTIME:-/proc/uptime}"
   if [ -r "$_uf" ]; then
-    _u="$(cut -d' ' -f1 "$_uf" 2>/dev/null)"
+    _u=""; _rest=""
+    read -r _u _rest <"$_uf" 2>/dev/null || _u=""
     _s="${_u%%.*}"; case "$_s" in ''|*[!0-9]*) _s=0 ;; esac
     case "$_u" in *.*) _f="${_u#*.}" ;; *) _f="" ;; esac
     _f="${_f}000"; _f="${_f%"${_f#???}"}"      # exactly the first three digits
@@ -625,7 +635,7 @@ do_apply() {
   else
     bc "apply:create-our-element"
     h POST "http://$RSI:$DMP/displaymanagement/renderingSurfaces" \
-      "{\"name\":\"$OURNAME\",\"display\":\"$DISP\",\"streamParameters\":\"$SP\",\"topLeftX\":0,\"topLeftY\":0,\"width\":1280,\"height\":480}"; echo
+      "{\"name\":\"$OURNAME\",\"display\":\"$DISP\",\"streamParameters\":\"$SP\",\"topLeftX\":0,\"topLeftY\":0,\"width\":$CLW,\"height\":$CLH}"; echo
     sleep 1
     GOT="$(id_of "$(uris)" "$OURNAME")"
     say "our internalIdentifier='$GOT' (want $OURID)"
@@ -653,7 +663,7 @@ do_restore() {
     [ -n "$DISP" ] && [ -n "$SP" ] || { bc "restore:abort:no-uris"; return 1; }
     bc "restore:recreate-nav"
     h POST "http://$RSI:$DMP/displaymanagement/renderingSurfaces" \
-      "{\"name\":\"$NAVNAME\",\"display\":\"$DISP\",\"streamParameters\":\"$SP\",\"topLeftX\":0,\"topLeftY\":0,\"width\":1280,\"height\":480}"; echo
+      "{\"name\":\"$NAVNAME\",\"display\":\"$DISP\",\"streamParameters\":\"$SP\",\"topLeftX\":0,\"topLeftY\":0,\"width\":$CLW,\"height\":$CLH}"; echo
     sleep 1
   else
     say "nav element already present (internalIdentifier $(id_of "$R" $NAVNAME))"
@@ -824,7 +834,7 @@ handover_attach() {
   port_probe; _pre="$PP_CLS"; _pre_ino="$PP_INO"
   bc "handover:attach"
   h POST "http://$RSI:$DMP/displaymanagement/renderingSurfaces" \
-    "{\"name\":\"$OURNAME\",\"display\":\"$DISP\",\"streamParameters\":\"$SP\",\"topLeftX\":0,\"topLeftY\":0,\"width\":1280,\"height\":480}" >/dev/null; echo
+    "{\"name\":\"$OURNAME\",\"display\":\"$DISP\",\"streamParameters\":\"$SP\",\"topLeftX\":0,\"topLeftY\":0,\"width\":$CLW,\"height\":$CLH}" >/dev/null; echo
   # wait for the ELEMENT to appear (an event), not a blind `sleep 1`: the id is
   # assigned by the server at create, so the read-back is the only honest gate.
   _i=0
@@ -1036,7 +1046,7 @@ handover_switch() {
   if [ "$OURID" != "$(id_of "$_elu" $OURNAME)" ]; then
     sub0; bc "switch:attach"; sub_add sync
     sub0; h POST "http://$RSI:$DMP/displaymanagement/renderingSurfaces" \
-      "{\"name\":\"$OURNAME\",\"display\":\"$DISP\",\"streamParameters\":\"$SP\",\"topLeftX\":0,\"topLeftY\":0,\"width\":1280,\"height\":480}" >/dev/null; sub_add post; echo
+      "{\"name\":\"$OURNAME\",\"display\":\"$DISP\",\"streamParameters\":\"$SP\",\"topLeftX\":0,\"topLeftY\":0,\"width\":$CLW,\"height\":$CLH}" >/dev/null; sub_add post; echo
   else
     say "HANDOVER SWITCH: our element already registered (internalIdentifier=$OURID)"
   fi
@@ -1159,7 +1169,7 @@ hand_back_to_nav_rollback() {
   fi
   if [ -z "$(uri_of "$(uris)" $NAVNAME)" ]; then
     h POST "http://$RSI:$DMP/displaymanagement/renderingSurfaces" \
-      "{\"name\":\"$NAVNAME\",\"display\":\"$_disp\",\"streamParameters\":\"$_sp\",\"topLeftX\":0,\"topLeftY\":0,\"width\":1280,\"height\":480}" >/dev/null; echo
+      "{\"name\":\"$NAVNAME\",\"display\":\"$_disp\",\"streamParameters\":\"$_sp\",\"topLeftX\":0,\"topLeftY\":0,\"width\":$CLW,\"height\":$CLH}" >/dev/null; echo
   fi
   if ! port_view; then
     nap 3; say "HANDOVER SWITCH: rollback DEGRADED (no /proc port view) -- nav re-created + resync sent"
@@ -1249,7 +1259,7 @@ handover_back() {
     [ -n "$SP" ] || { say "HANDOVER BACK NO-GO: no streamParameters uri"; return 1; }
     sub0; bc "handover:back:create-nav"; sub_add sync
     sub0; h POST "http://$RSI:$DMP/displaymanagement/renderingSurfaces" \
-      "{\"name\":\"$NAVNAME\",\"display\":\"$DISP\",\"streamParameters\":\"$SP\",\"topLeftX\":0,\"topLeftY\":0,\"width\":1280,\"height\":480}" >/dev/null; sub_add post; echo
+      "{\"name\":\"$NAVNAME\",\"display\":\"$DISP\",\"streamParameters\":\"$SP\",\"topLeftX\":0,\"topLeftY\":0,\"width\":$CLW,\"height\":$CLH}" >/dev/null; sub_add post; echo
   else
     say "HANDOVER BACK: the nav element is already present (trap predicted: no startShare will come without a resync)"
   fi
@@ -1323,13 +1333,17 @@ do_handover() {
   _st="${1:-full}"
   _to="${2:-}"
   bc "handover:start stage=$_st"
-  # The capture is DIAGNOSTICS: keep it alive so failures get named early, but
-  # its silence no longer degrades anything -- the gates read the kernel + RSI.
-  oracle_ensure
+  # The capture is DIAGNOSTICS ONLY (opt-out via MIB3_DLV_ORACLE=0 from
+  # pathb_daemon.sh so long drives don't write 8 MB/min to tmpfs).
+  if [ "${MIB3_DLV_ORACLE:-1}" = "1" ]; then
+    oracle_ensure
+  fi
   if oracle_live; then NOOR=0; else
     NOOR=1
-    say "HANDOVER NOTE: the MS-S log capture is silent (port $LOGPORT closed?) -- the named-failure"
-    say "  diagnostics are off; the gates run on the kernel + the RSI alone."
+    [ "${MIB3_DLV_ORACLE:-1}" = "1" ] && {
+      say "HANDOVER NOTE: the MS-S log capture is silent (port $LOGPORT closed?) -- the named-failure"
+      say "  diagnostics are off; the gates run on the kernel + the RSI alone."
+    }
   fi
   # The port view is the OPPOSITE: the primary gate.  Losing it is the only
   # thing that still degrades park/back to fixed waits.

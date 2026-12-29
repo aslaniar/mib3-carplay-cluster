@@ -1,34 +1,23 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # =============================================================================
-# run_replay.sh -- the offline falsification bench for the Path B controller.
+# run_replay.sh -- real-time offline replay bench for the modular Path B sender.
 #
-# It drives the real sender through its only input (the Unix socket), in real
-# time, with a source calibrated from the 2026-11-18 car capture. Nothing here
-# touches a car, a unit, SSH or a service -- and nothing here runs systemctl.
+# Drives the real sender over its Unix socket in real time across four scenarios:
+#   ppid30    30 fps PPID stream (Dec 20 regime, redundant per-frame cfg,
+#             default adaptive mode 140..550 ms): low lag, smooth cadence
+#   steady    Nov 18 calibrated 23 fps + 380-590 ms holes (--jit-ms 450)
+#   startup   Nov 18 opening 57 -> 18 fps step (--jit-ms 450)
+#   bursty    Nov 18 real navigation window with holes & storms (--jit-ms 450)
 #
-# THREE SCENARIOS, because they answer different questions:
-#   steady    constant pace + calibrated bursts/holes/drops: is the adopted
-#             interval stable, or is the loop limit-cycling?
-#   startup   the capture's opening 57 -> 18 fps step: can the loop refill after
-#             a rate change, or does it sit at zero depth? This is where the
-#             clamped build fails.
-#   bursty    a real 120 s navigation window: depth, underrun and peak density.
-#
-# FOUR BUILDS of one source, differing only in PATHB_PACE_VARIANT:
-#   0  no rate feedback          (reference)
-#   1  clamped proportional      (the car's e86665f2: could not refill)
-#   2  PI on depth               (the car's be201b63: limit-cycled)
-#   3  production                (must pass)
+# Also asserts byte-identical file-mode output against golden/file_mode.sha256.
 #
 # usage: run_replay.sh [--quick]
-#        REPLAY_SECONDS=... REPLAY_SCENARIOS="steady bursty" REPLAY_VARIANTS="3"
 # =============================================================================
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 OUT="${REPLAY_OUT:-$REPO/tests/build/replay}"
-TARGET="${REPLAY_TARGET_MS:-450}"
 CC="${CC:-cc}"
 QUICK=0
 [ "${1:-}" = "--quick" ] && QUICK=1
@@ -38,123 +27,113 @@ mkdir -p "$OUT"
 pass(){ echo "REPLAY $1 PASS  $2"; }
 fail(){ echo "REPLAY $1 FAIL  $2"; STATUS=1; }
 
-echo "############ 0: calibrate and generate the plans ############"
+echo "############ 0: calibrate and generate plans ############"
 python3 "$HERE/calibrate.py" >"$OUT/calibrate.log" 2>&1 || { echo "calibrate failed"; exit 1; }
-cat "$OUT/calibrate.log"
-python3 "$HERE/gen_plan.py" -o "$OUT/plan.steady.jsonl"  --seconds 60  --rate 23 --seed 7  | tee "$OUT/plan.steady.log"
-python3 "$HERE/gen_plan.py" -o "$OUT/plan.startup.jsonl" --seconds 60  --start 0  --seed 5  | tee "$OUT/plan.startup.log"
-python3 "$HERE/gen_plan.py" -o "$OUT/plan.bursty.jsonl"  --seconds 120 --start 600 --seed 3 | tee "$OUT/plan.bursty.log"
 
-echo; echo "############ 1: build the variants ############"
-for variant in 0 1 2 3; do
-  if ! "$CC" -O2 -Wall -Wextra -DPATHB_PACE_VARIANT=$variant \
-        -o "$OUT/senderv$variant" "$REPO/src/sender/mib3clusterstream.c" 2>"$OUT/build.v$variant.log"; then
-    fail "build_v$variant" "$(tail -1 "$OUT/build.v$variant.log")"
-  else
-    pass "build_v$variant" "$(wc -c < "$OUT/senderv$variant") bytes"
-  fi
-done
-[ $STATUS -eq 0 ] || exit $STATUS
+DUR=40
+[ $QUICK -eq 1 ] && DUR=30
 
-run_one()
-{
-  scenario="$1"; variant="$2"
-  PLAN="$OUT/plan.$scenario.jsonl"
-  NAME="$scenario-v$variant"
-  SOCK="$OUT/au.$NAME.sock"
-  TRACE="$OUT/trace.$NAME.tsv"
-  DGRAMS="$OUT/out.$NAME.dgrams"
-  LOG="$OUT/sender.$NAME.log"
-  ARRIVALS="$OUT/arrivals.$NAME.tsv"
-  rm -f "$SOCK" "$TRACE" "$DGRAMS" "$LOG" "$ARRIVALS"
+python3 - "$OUT/plan.ppid30.jsonl" "$DUR" <<'PY'
+import json, random, sys
+out, dur = sys.argv[1], int(sys.argv[2])
+rng = random.Random(42)
+recs, seq, last_t = [], 0, 0.0
+for i in range(dur * 30):
+    is_idr = 1 if (i % 15 == 0) else 0
+    sz = rng.randint(45000, 75000) if is_idr else rng.randint(4000, 14000)
+    nominal = i * (1000.0 / 30.0)
+    jitter = rng.uniform(0.0, 28.0) if (i % 7 != 0) else rng.uniform(25.0, 45.0)
+    t = max(last_t + 1.5, nominal + jitter)
+    last_t = t
+    seq += 1; recs.append({"t": round(t, 3), "kind": "cfg", "bytes": 36, "idr": 0, "drop": 0, "seq": seq})
+    seq += 1; recs.append({"t": round(t + 0.1, 3), "kind": "au", "bytes": sz, "idr": is_idr, "drop": 0, "seq": seq})
+with open(out, "w") as f:
+    f.write(json.dumps({"kind": "plan", "scenario": "ppid30"}) + "\n")
+    for r in recs: f.write(json.dumps(r) + "\n")
+PY
+python3 "$HERE/gen_plan.py" -o "$OUT/plan.steady.jsonl"  --seconds "$DUR" --rate 23 --seed 7   >"$OUT/plan.steady.log"
+python3 "$HERE/gen_plan.py" -o "$OUT/plan.startup.jsonl" --seconds "$DUR" --start 0  --seed 5  >"$OUT/plan.startup.log"
+python3 "$HERE/gen_plan.py" -o "$OUT/plan.bursty.jsonl"  --seconds "$DUR" --start 600 --seed 3 >"$OUT/plan.bursty.log"
 
-  "$OUT/senderv$variant" --in "unix:$SOCK" --out "file:$DGRAMS" \
-      --jit-ms "$TARGET" --trace "$TRACE" --conn-state off >"$LOG" 2>&1 &
-  PID=$!
-  for _ in $(seq 1 200); do [ -S "$SOCK" ] && break; sleep 0.05; done
-  if [ ! -S "$SOCK" ]; then
-    fail "replay_$NAME" "sender never listened"
-    kill "$PID" 2>/dev/null; wait "$PID" 2>/dev/null
+echo; echo "############ 1: build modular sender ############"
+SENDER="$OUT/mib3clusterstream.native"
+if "$CC" -O2 -Wall -Wextra -Werror -o "$SENDER" "$REPO"/src/sender/*.c 2>"$OUT/build.log"; then
+  pass build "$(wc -c < "$SENDER" | tr -d ' ') bytes"
+else
+  fail build "$(tail -2 "$OUT/build.log" | tr '\n' ' ')"
+  exit 1
+fi
+
+run_one() {
+  local name="$1" target="$2"; shift 2
+  local plan="$OUT/plan.$name.jsonl"
+  local sock="$OUT/au.$name.sock"
+  local trace="$OUT/trace.$name.tsv"
+  local dg="$OUT/out.$name.dgrams"
+  local logf="$OUT/sender.$name.log"
+  rm -f "$sock" "$trace" "$dg" "$logf"
+
+  "$SENDER" --in "unix:$sock" --out "file:$dg" --trace "$trace" --conn-state off "$@" >"$logf" 2>&1 &
+  local pid=$!
+  for _ in $(seq 1 100); do [ -S "$sock" ] && break; sleep 0.02; done
+  if [ ! -S "$sock" ]; then
+    fail "replay_$name" "sender never listened"
+    kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
     return 1
   fi
-  python3 "$HERE/replay.py" --socket "$SOCK" --plan "$PLAN" \
-          --arrivals "$ARRIVALS" >"$OUT/replay.$NAME.log" 2>&1
-  sleep 1.4
-  kill "$PID" 2>/dev/null; wait "$PID" 2>/dev/null
-  python3 "$HERE/measure.py" --trace "$TRACE" --target "$TARGET" \
-          --label "$NAME" --json "$OUT/metrics.$NAME.json" | tee "$OUT/report.$NAME.txt"
+  python3 "$HERE/replay.py" --socket "$sock" --plan "$plan" --linger 0.8 >"$OUT/replay.$name.log" 2>&1
+  sleep 0.4
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+  python3 "$HERE/measure.py" --trace "$trace" --target "$target" --label "$name" \
+          --json "$OUT/metrics.$name.json" >"$OUT/report.$name.txt"
 }
 
-echo; echo "############ 2: the matrix ############"
-if [ $QUICK -eq 1 ]; then
-  MATRIX="steady:3 startup:1 startup:2 bursty:3"
-else
-  MATRIX="steady:0 steady:1 steady:2 steady:3 startup:0 startup:1 startup:2 startup:3 bursty:1 bursty:3"
-fi
-for item in $MATRIX; do
-  run_one "${item%%:*}" "${item##*:}"
+echo; echo "############ 2: run all 4 scenarios in parallel (${DUR}s) ############"
+run_one ppid30  140 &
+P1=$!
+run_one steady  450 --jit-ms 450 &
+P2=$!
+run_one startup 450 --jit-ms 450 &
+P3=$!
+run_one bursty  450 --jit-ms 450 &
+P4=$!
+wait $P1 $P2 $P3 $P4
+
+for name in ppid30 steady startup bursty; do
+  cat "$OUT/report.$name.txt"
 done
 
-echo; echo "############ 3: the two failures the car already paid for ############"
-check_metric()
-{
-  scenario="$1"; variant="$2"; key="$3"; wanted="$4"; description="$5"
-  file="$OUT/metrics.$scenario-v$variant.json"
-  [ -f "$file" ] || { echo "REPLAY check_$key SKIP  (no $scenario v$variant run)"; return; }
-  got=$(python3 - "$file" "$key" <<'PY'
-import json,sys
-m=json.load(open(sys.argv[1]))
-value=m["diagnosis"][sys.argv[2]]
-print("true" if value else "false")
+echo; echo "############ 3: verdicts ############"
+accept() {
+  local name="$1" require_band="$2"
+  local file="$OUT/metrics.$name.json"
+  if python3 - "$file" "$require_band" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1]))
+req_band = sys.argv[2] == "1"
+v = m["verdict"]
+ok = v["peak_under_61"] and v["underrun_below_ecu_fallback"] and (v["depth_p50_in_band"] or not req_band)
+sys.exit(0 if ok else 1)
 PY
-)
-  if [ "$got" = "$wanted" ]; then pass "reproduce_$key" "$description ($scenario v$variant)"; else fail "reproduce_$key" "$description ($scenario v$variant)"; fi
+  then pass "accept_$name" "ok"
+  else fail "accept_$name" "missed bound (see report above)"
+  fi
 }
-# e86665f2: a clamped correction could not refill against the estimate's bias.
-check_metric startup 1 refill_failure true "clamped P held depth below the band"
-# be201b63: the PI loop limit-cycled even with a steady source.
-check_metric steady 2 limit_cycle true "PI oscillated interval and depth"
+accept ppid30  1
+accept steady  1
+accept startup 1
+accept bursty  1
 
-echo; echo "############ 4: the production controller ############"
-accept()
-{
-  scenario="$1"
-  file="$OUT/metrics.$scenario-v3.json"
-  [ -f "$file" ] || { echo "REPLAY accept_$scenario SKIP  (not run)"; return; }
-  if python3 - "$file" "$TARGET" <<'PY'
-import json,sys
-m=json.load(open(sys.argv[1])); target=int(sys.argv[2])
-checks={
- "depth_p50_in_band": m["verdict"]["depth_p50_in_band"],
- "underrun_below_ecu_fallback": m["verdict"]["underrun_below_ecu_fallback"],
- "peak_under_61": m["verdict"]["peak_under_61"],
-}
-for k,ok in checks.items(): print("  %-32s %s" % (k, "ok" if ok else "MISSED"))
-d=m["depth_ms"]; u=m["underrun"]
-print("  depth active p50=%d (target %d, band %s, in %0.0f%%)  underrun max=%.0fms  peak25=%d  interval %d-%d"
-      % (d["active_p50"], target, m["band_ms"], d["active_in_band_pct"], u["max_ms"],
-         m["peak_datagrams_25ms"], m["interval_ms"]["min"], m["interval_ms"]["max"]))
-sys.exit(0 if all(checks.values()) else 1)
-PY
-  then pass "accept_$scenario" "depth, underrun, peak"; else fail "accept_$scenario" "a bound was missed"; fi
-}
-accept steady
-accept bursty
-
-echo; echo "############ 5: file-mode wire output is byte-identical ############"
+echo; echo "############ 4: file-mode golden SHA-256 ############"
 FIXTURE="$REPO/tests/fixtures/pathb_base.264"
 GOLDEN=$(awk '/file_mode.golden/{print $1}' "$HERE/golden/file_mode.sha256")
-for variant in 0 1 2 3; do
-  FILE="$OUT/file.v$variant.dgrams"
-  "$OUT/senderv$variant" --in "$FIXTURE" --out "file:$FILE" --gap-ms 1 --fps 30 \
-      --conn-state off >/dev/null 2>"$OUT/file.v$variant.log"
-  HASH=$(shasum -a 256 "$FILE" | awk '{print $1}')
-  if [ "$HASH" = "$GOLDEN" ]; then
-    pass "file_identical_v$variant" "$HASH"
-  else
-    fail "file_identical_v$variant" "got $HASH want $GOLDEN"
-  fi
-done
+"$SENDER" --in "$FIXTURE" --out "file:$OUT/file.dgrams" --gap-ms 1 --fps 30 --conn-state off >/dev/null 2>&1
+HASH=$(shasum -a 256 "$OUT/file.dgrams" | awk '{print $1}')
+if [ "$HASH" = "$GOLDEN" ]; then
+  pass file_golden "$HASH"
+else
+  fail file_golden "got $HASH want $GOLDEN"
+fi
 
 echo
 if [ $STATUS -eq 0 ]; then

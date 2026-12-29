@@ -113,4 +113,12 @@ extern int   mib3_ppid_knob(const char *rawValue, char *targetOut);
 extern unsigned long mib3_ppid_transitions(void);
 extern const char *mib3_ppid_target_default(void);
 
+/* high-level runtime entry points (owned by mib3ppid.c; zero setenv) */
+extern void mib3_ppid_ensure(
+    void (*logMessage)(const char *),
+    int (*protectMemory)(void *, unsigned long, int),
+    int (*configGet)(const char *key, char *outBuf, unsigned long outCap),
+    int (*configSet)(const char *key, const char *value));
+extern void mib3_ppid_handle_command(const char *text, int length);
+
 #endif /* MIB3_SHARED_H */

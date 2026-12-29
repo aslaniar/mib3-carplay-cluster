@@ -4,25 +4,15 @@
 # pathb_events.py -- the shim's event socket, relayed to a file the daemon reads.
 #
 # Pure plumbing, no logic: bind the AF_UNIX datagram socket the shim sends
-# session events to, append each datagram as one line, and never decide
-# anything.  A shell cannot recvfrom(), which is why this exists; the daemon
-# reads the lines with tail -c and stays a single /bin/sh process.
-#
-# On startup it also asks the shim "describe" from the bound socket, so the
-# shim's answer (a missed session_started, e.g. across a daemon restart)
-# arrives as an ordinary line.  Best effort: if the shim is not injected the
-# send fails and nothing happens.
+# session events to, label it for carplay::app BEFORE sending "describe" (so
+# the shim's reply never hits a startup SMACK race), append each datagram as
+# one line, and never decide anything.
 #
 # py2/py3 compatible: the unit runs python 2.7, the desk runs python 3.
 # THE py2 TRAP (paid for on the 2026-12-17 drive): on 2.7 socket.error is an
 # IOError, NOT an OSError (they are siblings under EnvironmentError), so
-# `except OSError:` around a socket call lets the error escape there while
-# catching everything on py3 -- where socket.error IS an OSError alias.  The
-# describe sendto then crash-looped the bridge 6051 times (1.5 MB of
-# tracebacks in pathb_events.log) while /dev/shm/pathb_ask.sock was missing,
-# which also meant NO event socket for the shim, so every session edge was
-# lost until the socket appeared.  Every socket/file except here must name
-# BOTH exception classes.
+# every socket except must name (OSError, IOError, socket.error) and every
+# file except must name (IOError, OSError).
 #
 #   pathb_events.py [event-sock] [lines-file] [ask-sock]
 #
@@ -30,11 +20,25 @@
 # ============================================================================
 import os
 import socket
+import subprocess
 import sys
 
 DEFAULT_EVENT_SOCK = "/dev/shm/pathb_event.sock"
 DEFAULT_LINES = "/dev/shm/pathb_event.lines"
 DEFAULT_ASK_SOCK = "/dev/shm/pathb_ask.sock"
+
+
+def _label_socket(path):
+    """Best-effort SMACK label before sending describe (no-op on non-SMACK hosts)."""
+    try:
+        devnull = open(os.devnull, "wb")
+        try:
+            subprocess.call(["chsmack", "-a", "carplay::app", path],
+                            stdout=devnull, stderr=devnull)
+        finally:
+            devnull.close()
+    except (IOError, OSError):
+        pass
 
 
 def main():
@@ -52,10 +56,11 @@ def main():
         os.chmod(event_sock, 0o777)
     except OSError:
         pass
+    _label_socket(event_sock)
 
     # ask the shim for the current session; its reply lands on this socket
     # and is relayed like any other event.  b"" works on py2 and py3 alike.
-    # (OSError, socket.error): py2 needs both -- see the header note.
+    # (OSError, IOError, socket.error): py2 needs all three -- see header note.
     try:
         receiver.sendto(b"describe", ask_sock)
     except (OSError, IOError, socket.error):
@@ -71,8 +76,10 @@ def main():
             continue
         try:
             out = open(lines_path, "a")
-            out.write(line + "\n")
-            out.close()
+            try:
+                out.write(line + "\n")
+            finally:
+                out.close()
         except (IOError, OSError):
             continue
 
