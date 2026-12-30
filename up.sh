@@ -34,8 +34,8 @@ set -u
 SHIM_PIN=792a0d278eb82a58c50689acf9d95658
 SENDER_PIN=6a8e31412055509ca544847240d9bbac
 WHEEL_PIN=9dab52a49e8a757b7dda7720c3ad9ea9
-CPS_JAR=cps-agent-202612300154.jar
-CPS_JAR_PIN=ddd0a97e3ad72ff58f2f7f23be8731e6
+CPS_JAR=cps-agent-202612291945.jar
+CPS_JAR_PIN=f1f905813a098a65ac4da54472fcfb40
 ATTACH_JAR=attach-client.jar
 ATTACH_PIN=5a02778c3059d1897cc5d68ecdf1a9ac
 
@@ -152,9 +152,14 @@ knobs() {
   [ "$_en" = "off" ] && { _add=0; _nt=off; } || { _add=1; _nt=filter; _en=on; }
   [ "$_eta" = "on" ] && _eta_q="yes" || _eta_q="no"
   case "$_mode" in
-    minimal) _va_init_kv="MIB3_SHIM_VA_INITIAL=1"; _url="maps:/car/instrumentcluster?showETA=${_eta_q}&maneuverLayout=topAligned&showSpeedLimit=no" ;;
-    full)    _va_init_kv="MIB3_SHIM_VA_INITIAL=3"; _url="maps:/car/instrumentcluster?showETA=${_eta_q}&maneuverLayout=leftAligned&showSpeedLimit=no" ;;
-    *)       _va_init_kv="MIB3_SHIM_VA_INITIAL=2"; _url="maps:/car/instrumentcluster/map?showETA=${_eta_q}&maneuverLayout=topAligned&showSpeedLimit=no" ;;
+    minimal) _mode=center ;;
+    full)    _mode=left ;;
+  esac
+  case "$_mode" in
+    center) _va_init_kv="MIB3_SHIM_VA_INITIAL=1"; _url="maps:/car/instrumentcluster?showETA=${_eta_q}&maneuverLayout=topAligned&showSpeedLimit=no" ;;
+    left)   _va_init_kv="MIB3_SHIM_VA_INITIAL=3"; _url="maps:/car/instrumentcluster?showETA=${_eta_q}&maneuverLayout=leftAligned&showSpeedLimit=no" ;;
+    right)  _va_init_kv="MIB3_SHIM_VA_INITIAL=5"; _url="maps:/car/instrumentcluster?showETA=${_eta_q}&maneuverLayout=rightAligned&showSpeedLimit=no" ;;
+    *)      _va_init_kv="MIB3_SHIM_VA_INITIAL=2"; _url="maps:/car/instrumentcluster/map?showETA=${_eta_q}&maneuverLayout=topAligned&showSpeedLimit=no" ;;
   esac
   _tmp="/dev/shm/.mib3shim.cfg.$$"
   cat > "$_tmp" <<EOF
@@ -167,7 +172,7 @@ MIB3_SHIM_H=$_ch
 MIB3_SHIM_NAVTEXT=$_nt
 MIB3_SHIM_PPID=on
 MIB3_SHIM_VIEWAREAS=1
-MIB3_SHIM_VA_COUNT=5
+MIB3_SHIM_VA_COUNT=6
 MIB3_SHIM_VA_VISIBLE=0
 MIB3_SHIM_VA_NOOUTSIDE=1
 $_va_init_kv
@@ -177,10 +182,11 @@ EOF
   if [ "$_cw" = "1280" ] && [ "$_ch" = "480" ]; then
     cat >> "$_tmp" <<'EOF'
 MIB3_SHIM_VA0=0,0,1280,480,0,0,1280,480
-MIB3_SHIM_VA1=0,0,1280,480,439,50,397,375
+MIB3_SHIM_VA1=0,0,1280,480,462,60,350,370
 MIB3_SHIM_VA2=0,0,1280,480,0,10,1280,400
-MIB3_SHIM_VA3=0,0,1280,480,70,50,1210,370
+MIB3_SHIM_VA3=0,0,1280,480,45,60,1210,370
 MIB3_SHIM_VA4=0,0,1280,480,0,0,1280,440
+MIB3_SHIM_VA5=0,0,1280,480,45,60,1190,370
 EOF
   fi
   chmod 644 "$_tmp" 2>/dev/null || true

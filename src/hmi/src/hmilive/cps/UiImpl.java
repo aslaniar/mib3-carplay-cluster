@@ -49,15 +49,15 @@ import java.util.function.Predicate;
  *     and extend its scroll maximum.  The dropdown overlay is a view-root child.
  *
  * State files (same contract as cps):
- *   /dev/shm/carplay_mode  (off | minimal | full)
+ *   /dev/shm/carplay_mode  (off | left | center | right; legacy minimal->center, full->left)
  *   /dev/shm/carplay_eta   (on | off)
  */
 final class UiImpl {
     private static final String HOST_VIEW = "CAR_SETUP_MFA_SETTINGS";
     private static final String DONOR_VIEW = "SYSTEM_SETUP_MAIN";
 
-    private static final String[] MODES = {"off", "minimal", "full"};
-    private static final String[] LABELS = {"Off", "Minimal", "Full"};
+    private static final String[] MODES = {"off", "left", "center", "right"};
+    private static final String[] LABELS = {"Off", "Left", "Center", "Right"};
     private static final String SECTION_TITLE = "Carplay Settings";
     private static final String MODE_ROW_LABEL = "Guidance cards";
     private static final String ENABLED_ROW_LABEL = "Cluster map";
@@ -97,11 +97,6 @@ final class UiImpl {
     private Image enabledOff, enabledOn, etaOff, etaOn;
     private WidgetModel enabledBox, etaBox;
     private final List<Object[]> clickArm = new ArrayList<>();
-    private final java.util.concurrent.ScheduledExecutorService alignSched =
-            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread t = new Thread(r, "cpsic-align"); t.setDaemon(true); return t;
-            });
-    private int alignTry;
 
 
     // donor templates: detached clones of the SYSTEM_SETUP_MAIN widgets, captured
@@ -453,8 +448,11 @@ final class UiImpl {
         if (ddList == null) throw new IllegalStateException("dropdown list not cloned");
         WidgetModel[] ci = {byName(ddList, "Item_SD1"), byName(ddList, "Item_SD2"), byName(ddList, "Item_USB1")};
         for (int i = 0; i < 3; i++) if (ci[i] == null) throw new IllegalStateException("dropdown item " + i + " missing");
+        // 4th option: clone the last donor item so the dropdown carries all four modes.
+        WidgetModel extraItem = clone(ci[2], "CPS_ModeItem4");
+        ci = new WidgetModel[]{ci[0], ci[1], ci[2], extraItem};
         ((ContainerModel) ddList).setChildren(ci);
-        ddList.set_itemCount(3);
+        ddList.set_itemCount(ci.length);
 
         armRow(modeRow, null);
         place(modeRow, ROW_X, 2 * ROW_STEP, ROW_W, ROW_H);
@@ -506,7 +504,7 @@ final class UiImpl {
         setText(byName(modeButton, "Right"), label(mode));
         armModeButtonEvents();
         clickArm.add(new Object[]{modeButton, (Runnable) this::armModeButtonEvents});
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < ci.length; i++) {
             final int idx = i;
             WidgetModel it = ci[i];
             fixListItem((ListItem) it);
@@ -530,7 +528,6 @@ final class UiImpl {
         try {
             modeButton.getController().addOutEventListener(new OutEventAdapter() {
                 public void outHMIEventFired(String e) {
-                    if ("dropDownOpened".equals(e)) { alignTry = 0; alignDropdown(); }
                     log.log("EVENT modeButton: " + e);
                 }
             });
@@ -902,40 +899,6 @@ final class UiImpl {
         } catch (Throwable t) { log.log("closeDropdown: " + t); }
     }
 
-    private void alignDropdown() {
-        try {
-            int h = dropDown.get_height();
-            if (h <= 0) {                       // layout not applied yet: retry in ~50 ms
-                if (alignTry++ < 10) scheduleAlign();
-                return;
-            }
-            // modeRow lives in the list container; dropDown in the view-root overlay.
-            // The controller anchors the popup at the button's absolute y; when the
-            // row sits near the bottom of the page that pushes the options off-screen,
-            // so flip the popup above the row when it would overflow the view.
-            int screenH = view.get_height();
-            int target = modeRow.getAbsY();
-            if (target + h > screenH) target = Math.max(0, modeRow.getAbsY() - h);
-            int delta = target - dropDown.getAbsY();
-            if (delta != 0) {
-                ((DropDownModel) dropDown).set_yOffset(((DropDownModel) dropDown).get_yOffset() + delta);
-                dropDown.set_y(dropDown.get_y() + delta);
-            }
-        } catch (Throwable t) { log.log("alignDropdown: " + t); }
-    }
-
-    private void scheduleAlign() {
-        try {
-            alignSched.schedule(() -> {
-                try {
-                    ((Invoker) dispatcher).invoke(() -> {
-                        try { if (dropDown != null && dropDown.is_visible()) alignDropdown(); } catch (Throwable ignored) { }
-                    });
-                } catch (Throwable ignored) { }
-            }, 50, TimeUnit.MILLISECONDS);
-        } catch (Throwable ignored) { }
-    }
-
     private void applyTicks() {
         for (int i = 0; i < itemBoxes.size(); i++) {
             WidgetModel b = itemBoxes.get(i);
@@ -1127,7 +1090,6 @@ final class UiImpl {
         try {
             installCloneFactoryProxy(list, true);
             fixStockQuoteTitle();
-            if (dropDown != null && dropDown.is_visible()) alignDropdown();
         } catch (Throwable ignored) { }
     }
 
@@ -1181,7 +1143,7 @@ final class UiImpl {
                 || ((DropDownButtonModel) modeButton).get_dropDownRef() != dropDown) return true;
         if (listeners(modeButton) < 1) return true;
         if (listeners(find(etaRow, w -> w instanceof AbstractButtonModel)) < 1) return true;
-        if (items.size() != 3) return true;
+        if (items.size() != MODES.length) return true;
         for (WidgetModel it : items) if (listeners(find(it, w -> w instanceof AbstractButtonModel)) < 1) return true;
         return false;
     }
@@ -1288,7 +1250,12 @@ final class UiImpl {
     }
 
     private String readMode() {
-        try { String s = new String(Files.readAllBytes(Paths.get(modePath)), "UTF-8").trim(); for (String m : MODES) if (m.equals(s)) return m; } catch (Throwable ignored) { }
+        try {
+            String s = new String(Files.readAllBytes(Paths.get(modePath)), "UTF-8").trim();
+            if ("minimal".equals(s)) s = "center";
+            else if ("full".equals(s)) s = "left";
+            for (String m : MODES) if (m.equals(s)) return m;
+        } catch (Throwable ignored) { }
         return "off";
     }
 

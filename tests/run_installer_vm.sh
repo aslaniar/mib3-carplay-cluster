@@ -245,7 +245,7 @@ mv /tmp/USB /tmp/USB_UNPLUGGED
 sleep 3
 echo "T2_LAUNCH_LOG=$(test -s /dev/shm/mib3carplay/launch.log && echo yes || echo no)"
 echo "T2_UNIT_FILE=$(test -s /run/systemd/system/mib3carplay.service && echo yes || echo no)"
-echo "T2_KIT_STAGED=$(test -x /tmp/kit/mib3shim.so -a -f /tmp/kit/hmilive/cps-agent-202612300154.jar && echo yes || echo no)"
+echo "T2_KIT_STAGED=$(test -x /tmp/kit/mib3shim.so -a -f /tmp/kit/hmilive/cps-agent-202612291945.jar && echo yes || echo no)"
 echo "T2_PINS_VERIFIED=$(grep -c 'pin: .* ok' /dev/shm/mib3carplay/boot.log 2>/dev/null || echo 0)"
 echo "T2_SEEDED_MODE=$(cat /dev/shm/carplay_mode 2>/dev/null)"
 echo "T2_SEEDED_ETA=$(cat /dev/shm/carplay_eta 2>/dev/null)"
@@ -254,7 +254,7 @@ echo "T2_SEEDED_ETA=$(cat /dev/shm/carplay_eta 2>/dev/null)"
 /bin/busybox start-stop-daemon --start --background --make-pidfile \
   --pidfile /dev/shm/hmilive/carplay_mode_watch.pid --exec /bin/sh -- /tmp/kit/hmilive/carplay_mode_watch.sh
 sleep 1
-printf 'minimal\n' > /dev/shm/carplay_mode
+printf 'center\n' > /dev/shm/carplay_mode
 printf 'on\n'      > /dev/shm/carplay_eta
 sleep 2
 echo "T3_PERSIST_MODE=$(cat /data/mib3carplay/state/mode 2>/dev/null)"
@@ -324,13 +324,13 @@ ck t2_kit_staged_stickfree  yes "$(val T2_KIT_STAGED)"
 ck t2_all_5_pins_verified   5   "$(val T2_PINS_VERIFIED)"
 ck t2_default_mode_off      off "$(val T2_SEEDED_MODE)"
 ck t2_default_eta_off       off "$(val T2_SEEDED_ETA)"
-ck t3_persisted_mode        minimal "$(val T3_PERSIST_MODE)"
+ck t3_persisted_mode        center "$(val T3_PERSIST_MODE)"
 ck t3_persisted_eta         on  "$(val T3_PERSIST_ETA)"
 ck t4_upgrade_ok            yes "$(val T4_UPGRADE_OK)"
 ck t4_single_hook_upgrade   1   "$(val T4_CSH_SINGLE_HOOK)"
 ck t4_inode_kept_upgrade    yes "$(val T4_CSH_INO_SAME)"
 ck t4_smack_kept_upgrade    yes "$(val T4_CSH_SMACK_SAME)"
-ck t4_mode_preserved        minimal "$(val T4_MODE_KEPT)"
+ck t4_mode_preserved        center "$(val T4_MODE_KEPT)"
 ck t4_eta_preserved         on  "$(val T4_ETA_KEPT)"
 ck t4_dhcpd_migrated_to_ssh yes "$(val T4_DHCPD_MIGRATED_SSH)"
 ck t4_dhcpd_still_locked    yes "$(val T4_DHCPD_LOCKED)"
@@ -370,7 +370,7 @@ ck b2_csh_survived          "$T1_CSH_MD5"     "$(val2 B2_CSH_MD5)"
 ck b2_ino_survived          "$CARPLAY_INO_0"  "$(val2 B2_CSH_INO)"
 ck b2_smack_survived        "$CARPLAY_SMACK_0" "$(val2 B2_CSH_SMACK)"
 ck b2_unit_up_no_wifi       yes               "$(val2 B2_UNIT_UP)"
-ck b2_restored_mode         minimal           "$(val2 B2_RESTORED_MODE)"
+ck b2_restored_mode         center            "$(val2 B2_RESTORED_MODE)"
 ck b2_restored_eta          on                "$(val2 B2_RESTORED_ETA)"
 ck b2_all_5_pins_after_rb   5                 "$(val2 B2_PINS_VERIFIED)"
 

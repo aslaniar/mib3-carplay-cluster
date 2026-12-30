@@ -19,8 +19,8 @@ export PATH=/usr/sbin:/sbin:/usr/bin:/bin
 SHIM_PIN=792a0d278eb82a58c50689acf9d95658
 SENDER_PIN=6a8e31412055509ca544847240d9bbac
 WHEEL_PIN=9dab52a49e8a757b7dda7720c3ad9ea9
-CPS_JAR=cps-agent-202612300154.jar
-CPS_JAR_PIN=ddd0a97e3ad72ff58f2f7f23be8731e6
+CPS_JAR=cps-agent-202612291945.jar
+CPS_JAR_PIN=f1f905813a098a65ac4da54472fcfb40
 ATTACH_JAR=attach-client.jar
 ATTACH_PIN=5a02778c3059d1897cc5d68ecdf1a9ac
 
@@ -69,7 +69,8 @@ ENABLED=$(cat "$STATE/enabled" 2>/dev/null | tr -d ' \r\n')
 MODE=$(cat "$STATE/mode" 2>/dev/null | tr -d ' \r\n')
 ETA=$(cat "$STATE/eta"  2>/dev/null | tr -d ' \r\n')
 case "$ENABLED" in on|off)         ;; *) ENABLED=on ;; esac
-case "$MODE"    in off|minimal|full) ;; *) MODE=off ;; esac
+case "$MODE" in minimal) MODE=center ;; full) MODE=left ;; esac
+case "$MODE"    in off|center|left|right) ;; *) MODE=off ;; esac
 case "$ETA"     in on|off)         ;; *) ETA=off  ;; esac
 printf '%s\n' "$ENABLED" > /dev/shm/carplay_enabled
 printf '%s\n' "$MODE"    > /dev/shm/carplay_mode
@@ -123,9 +124,10 @@ done
 
 [ "$ETA" = "on" ] && ETA_Q="yes" || ETA_Q="no"
 case "$MODE" in
-  minimal) VA_INIT=1; URL="maps:/car/instrumentcluster?showETA=${ETA_Q}&maneuverLayout=topAligned&showSpeedLimit=no" ;;
-  full)    VA_INIT=3; URL="maps:/car/instrumentcluster?showETA=${ETA_Q}&maneuverLayout=leftAligned&showSpeedLimit=no" ;;
-  *)       VA_INIT=2; URL="maps:/car/instrumentcluster/map?showETA=${ETA_Q}&maneuverLayout=topAligned&showSpeedLimit=no" ;;
+  center) VA_INIT=1; URL="maps:/car/instrumentcluster?showETA=${ETA_Q}&maneuverLayout=topAligned&showSpeedLimit=no" ;;
+  left)   VA_INIT=3; URL="maps:/car/instrumentcluster?showETA=${ETA_Q}&maneuverLayout=leftAligned&showSpeedLimit=no" ;;
+  right)  VA_INIT=5; URL="maps:/car/instrumentcluster?showETA=${ETA_Q}&maneuverLayout=rightAligned&showSpeedLimit=no" ;;
+  *)      VA_INIT=2; URL="maps:/car/instrumentcluster/map?showETA=${ETA_Q}&maneuverLayout=topAligned&showSpeedLimit=no" ;;
 esac
 _cfg_tmp="/dev/shm/.mib3shim.cfg.$$"
 cat > "$_cfg_tmp" <<EOF
@@ -138,7 +140,7 @@ MIB3_SHIM_H=$CLUSTER_H
 MIB3_SHIM_NAVTEXT=$SHIM_NT
 MIB3_SHIM_PPID=on
 MIB3_SHIM_VIEWAREAS=1
-MIB3_SHIM_VA_COUNT=5
+MIB3_SHIM_VA_COUNT=6
 MIB3_SHIM_VA_VISIBLE=0
 MIB3_SHIM_VA_NOOUTSIDE=1
 MIB3_SHIM_VA_INITIAL=$VA_INIT
@@ -148,10 +150,11 @@ EOF
 if [ "$CLUSTER_W" = "1280" ] && [ "$CLUSTER_H" = "480" ]; then
   cat >> "$_cfg_tmp" <<'EOF'
 MIB3_SHIM_VA0=0,0,1280,480,0,0,1280,480
-MIB3_SHIM_VA1=0,0,1280,480,439,50,397,375
+MIB3_SHIM_VA1=0,0,1280,480,462,60,350,370
 MIB3_SHIM_VA2=0,0,1280,480,0,10,1280,400
-MIB3_SHIM_VA3=0,0,1280,480,70,50,1210,370
+MIB3_SHIM_VA3=0,0,1280,480,45,60,1210,370
 MIB3_SHIM_VA4=0,0,1280,480,0,0,1280,440
+MIB3_SHIM_VA5=0,0,1280,480,45,60,1190,370
 EOF
 fi
 chmod 644 "$_cfg_tmp" 2>/dev/null || true

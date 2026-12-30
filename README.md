@@ -10,7 +10,7 @@ Extend Apple CarPlay navigation onto the VW Digital Cockpit Pro instrument clust
 - **Automatic takeover & hand-back** — one resident supervisor (`pathb_daemon.sh`) takes the cluster when CarPlay starts streaming and hands it back to the car's native map on disconnect.
 - **Native "Carplay Settings" HMI menu** — appends a stock-styled **Carplay Settings** section to the bottom of **Vehicle → Settings → Instrument cluster** with:
   - **Cluster map:** master boolean toggle for the mod; when off the controls below are disabled and greyed out
-  - **Guidance cards:** `Off` (map-only), `Minimal` (centred turn card), `Full` (side-column turn card)
+  - **Guidance cards:** `Off` (map-only), `Left` (side-column turn card, left), `Center` (centred turn card), `Right` (side-column turn card, right)
   - **ETA card:** `On` / `Off` toggle
   - Settings apply live and **persist across reboots** in `/data/mib3carplay/state/`.
 - **USB Factory-Update Installer (no Bluetooth exploit, no SSH, no `p19`/`/vw` edits)** — installs entirely to `/data/mib3carplay/` (~330 KB) and triggers via ISC `dhcpd`'s `on commit` hook on `/data/lge/wlan/dhcpd.conf` (validated with `dhcpd -t` and locked with `chattr +i`). Zero edits to system partitions and zero `FailureAction=reboot-immediate` services touched.

@@ -741,13 +741,21 @@ knobs_once(){   # once per carplay process -- writes /dev/shm/mib3shim.cfg (ZERO
   [ "$_en" = "off" ] && { _add=0; _nt_kv="MIB3_SHIM_NAVTEXT=off"; } || { _add=1; _nt_kv="MIB3_SHIM_NAVTEXT=filter"; _en=on; }
   [ "$_eta" = "on" ] && _eta_q="yes" || _eta_q="no"
   case "$_mode" in
-    minimal)
+    minimal) _mode=center ;;
+    full)    _mode=left ;;
+  esac
+  case "$_mode" in
+    center)
       _va_init_kv="MIB3_SHIM_VA_INITIAL=1"
       _url="maps:/car/instrumentcluster?showETA=${_eta_q}&maneuverLayout=topAligned&showSpeedLimit=no"
       ;;
-    full)
+    left)
       _va_init_kv="MIB3_SHIM_VA_INITIAL=3"
       _url="maps:/car/instrumentcluster?showETA=${_eta_q}&maneuverLayout=leftAligned&showSpeedLimit=no"
+      ;;
+    right)
+      _va_init_kv="MIB3_SHIM_VA_INITIAL=5"
+      _url="maps:/car/instrumentcluster?showETA=${_eta_q}&maneuverLayout=rightAligned&showSpeedLimit=no"
       ;;
     *)
       _va_init_kv="MIB3_SHIM_VA_INITIAL=2"
@@ -764,7 +772,7 @@ MIB3_SHIM_W=$CLUSTER_W
 MIB3_SHIM_H=$CLUSTER_H
 MIB3_SHIM_PPID=on
 MIB3_SHIM_VIEWAREAS=1
-MIB3_SHIM_VA_COUNT=5
+MIB3_SHIM_VA_COUNT=6
 MIB3_SHIM_VA_VISIBLE=0
 MIB3_SHIM_VA_NOOUTSIDE=1
 $_va_init_kv
@@ -775,10 +783,11 @@ EOF
   if [ "$CLUSTER_W" = "1280" ] && [ "$CLUSTER_H" = "480" ]; then
     cat >> "$_tmp" <<'EOF'
 MIB3_SHIM_VA0=0,0,1280,480,0,0,1280,480
-MIB3_SHIM_VA1=0,0,1280,480,439,50,397,375
+MIB3_SHIM_VA1=0,0,1280,480,462,60,350,370
 MIB3_SHIM_VA2=0,0,1280,480,0,10,1280,400
-MIB3_SHIM_VA3=0,0,1280,480,70,50,1210,370
+MIB3_SHIM_VA3=0,0,1280,480,45,60,1210,370
 MIB3_SHIM_VA4=0,0,1280,480,0,0,1280,440
+MIB3_SHIM_VA5=0,0,1280,480,45,60,1190,370
 EOF
   fi
   chmod 644 "$_tmp" 2>/dev/null || true

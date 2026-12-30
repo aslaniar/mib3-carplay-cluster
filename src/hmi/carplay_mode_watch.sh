@@ -11,10 +11,11 @@
 #             CarPlay session does not advertise cluster (MIB3_SHIM_ADD=0,
 #             NAVTEXT=off)
 #
-# Mode mapping (rev 4, field-verified 2026-12-21; VA3 height tuned 2026-12-28):
-#   off     = /map  (map-only: no guidance card; full-info ETA), vi 1
-#   minimal = root + topAligned (centred guidance card at VA1), vi 1
-#   full    = root + left/rightAligned (side-column card at VA3 400px tall), vi 3
+# Mode mapping (4-way: off / left / center / right; legacy minimal->center, full->left):
+#   off    = /map  (map-only: no guidance card; full-info ETA), vi 1
+#   center = root + topAligned (centred guidance card at VA1), vi 1
+#   left   = root + leftAligned (side-column card at VA3 45,60,1210,370), vi 3
+#   right  = root + rightAligned (side-column card at VA5 45,60,1190,370), vi 5
 #
 # Log: /dev/shm/hmilive/carplay_mode_apply.log
 # ============================================================================
@@ -118,7 +119,7 @@ MIB3_SHIM_W=$_cw
 MIB3_SHIM_H=$_ch
 MIB3_SHIM_PPID=on
 MIB3_SHIM_VIEWAREAS=1
-MIB3_SHIM_VA_COUNT=5
+MIB3_SHIM_VA_COUNT=6
 MIB3_SHIM_VA_VISIBLE=0
 MIB3_SHIM_VA_NOOUTSIDE=1
 MIB3_SHIM_VA_INITIAL=$2
@@ -129,10 +130,11 @@ EOF
   if [ "$_cw" = "1280" ] && [ "$_ch" = "480" ]; then
     cat >> "$_tmp" <<'EOF'
 MIB3_SHIM_VA0=0,0,1280,480,0,0,1280,480
-MIB3_SHIM_VA1=0,0,1280,480,439,50,397,375
+MIB3_SHIM_VA1=0,0,1280,480,462,60,350,370
 MIB3_SHIM_VA2=0,0,1280,480,0,10,1280,400
-MIB3_SHIM_VA3=0,0,1280,480,70,50,1210,370
+MIB3_SHIM_VA3=0,0,1280,480,45,60,1210,370
 MIB3_SHIM_VA4=0,0,1280,480,0,0,1280,440
+MIB3_SHIM_VA5=0,0,1280,480,45,60,1190,370
 EOF
   fi
   chmod 644 "$_tmp" 2>/dev/null || true
@@ -159,7 +161,11 @@ while true; do
     eta=$(cat "$eta_file" 2>/dev/null | tr -d ' \r\n')
     [ "$eta" = "on" ] || eta=off
     case "$m" in
-      off|minimal|full) ;;
+      minimal) m=center ;;
+      full)    m=left ;;
+    esac
+    case "$m" in
+      off|center|left|right) ;;
       *) m=off ;;
     esac
 
@@ -188,12 +194,15 @@ while true; do
     if [ "$key" != "$last" ]; then
       base_root='maps:/car/instrumentcluster?showETA=no&maneuverLayout=topAligned&showSpeedLimit=no'
       case "$m" in
-        off)     url="${MIB3_WATCH_URL_OFF:-maps:/car/instrumentcluster/map?showETA=no&maneuverLayout=topAligned&showSpeedLimit=no}"; vi="${MIB3_WATCH_VI_OFF:-1}" ;;
-        minimal) url="${MIB3_WATCH_URL_MINIMAL:-$base_root}"; vi="${MIB3_WATCH_VI_MINIMAL:-1}" ;;
-        full)
-          side="${MIB3_WATCH_FULL_SIDE:-left}"
-          url="${MIB3_WATCH_URL_FULL:-maps:/car/instrumentcluster?showETA=no&maneuverLayout=${side}Aligned&showSpeedLimit=no}"
-          vi="${MIB3_WATCH_VI_FULL:-3}"
+        off)    url="${MIB3_WATCH_URL_OFF:-maps:/car/instrumentcluster/map?showETA=no&maneuverLayout=topAligned&showSpeedLimit=no}"; vi="${MIB3_WATCH_VI_OFF:-1}" ;;
+        center) url="${MIB3_WATCH_URL_CENTER:-maps:/car/instrumentcluster?showETA=no&maneuverLayout=topAligned&showSpeedLimit=no}"; vi="${MIB3_WATCH_VI_CENTER:-1}" ;;
+        left)
+          url="${MIB3_WATCH_URL_LEFT:-maps:/car/instrumentcluster?showETA=no&maneuverLayout=leftAligned&showSpeedLimit=no}"
+          vi="${MIB3_WATCH_VI_LEFT:-3}"
+          ;;
+        right)
+          url="${MIB3_WATCH_URL_RIGHT:-maps:/car/instrumentcluster?showETA=no&maneuverLayout=rightAligned&showSpeedLimit=no}"
+          vi="${MIB3_WATCH_VI_RIGHT:-5}"
           ;;
       esac
       if [ "$eta" = "on" ]; then
