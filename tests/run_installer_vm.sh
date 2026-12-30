@@ -245,7 +245,7 @@ mv /tmp/USB /tmp/USB_UNPLUGGED
 sleep 3
 echo "T2_LAUNCH_LOG=$(test -s /dev/shm/mib3carplay/launch.log && echo yes || echo no)"
 echo "T2_UNIT_FILE=$(test -s /run/systemd/system/mib3carplay.service && echo yes || echo no)"
-echo "T2_KIT_STAGED=$(test -x /tmp/kit/mib3shim.so -a -f /tmp/kit/hmilive/cps-agent-202612292216.jar && echo yes || echo no)"
+echo "T2_KIT_STAGED=$(test -x /tmp/kit/mib3shim.so -a -f /tmp/kit/hmilive/cps-agent-202612292545.jar && echo yes || echo no)"
 echo "T2_PINS_VERIFIED=$(grep -c 'pin: .* ok' /dev/shm/mib3carplay/boot.log 2>/dev/null || echo 0)"
 echo "T2_SEEDED_MODE=$(cat /dev/shm/carplay_mode 2>/dev/null)"
 echo "T2_SEEDED_ETA=$(cat /dev/shm/carplay_eta 2>/dev/null)"

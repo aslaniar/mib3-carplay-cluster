@@ -4,6 +4,7 @@
  *                        slots (mib3_nt_connect/send/close) and the frozen
  *                        navigation-text gate in mib3navtext.c.
  * ==========================================================================*/
+#include "shim_config.h"
 #include "shim_log.h"
 #include "shim_platform.h"
 
@@ -12,6 +13,17 @@ typedef void *(*versionedLookupFunction)(void *, const char *, const char *);
 static void navigation_text_log(const char *message)
 {
     log_message("navigation-text", message);
+}
+
+/* The gate's ring of knob sources (MIB3_SHIM_NAVTEXT, _DROP, _PATH).  The boot
+ * scripts write all of them to /dev/shm/mib3shim.cfg since the 2026-12-28
+ * rewrite dropped target_env.py, so reload the file on every read: a live mode
+ * change (carplay_mode_watch.sh rewriting the cfg) lands on the next record.
+ * shim_config_get() itself still falls back to the read-only environment. */
+static int navigation_text_knob(const char *key, char *outBuf, unsigned long outCap)
+{
+    shim_config_load_if_changed();
+    return shim_config_get(key, outBuf, outCap);
 }
 
 static void *resolve_real_libc_symbol(const char *symbolName, void *linkedSymbol)
@@ -48,6 +60,7 @@ static void arm_navigation_text_gate(void)
     if (!realSend)    realSend    = (void *)send;
     if (!realClose)   realClose   = (void *)close;
 
+    mib3_navtext_set_knob_lookup(navigation_text_knob);
     mib3_navtext_install(navigation_text_log,
                          (int (*)(int, const void *, unsigned int))realConnect,
                          (long (*)(int, const void *, unsigned long, int))realSend,

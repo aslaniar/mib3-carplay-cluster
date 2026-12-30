@@ -62,8 +62,10 @@
  *
  * Modes
  * -----
- * The mode is read per record, so it can be changed between phone plugs with
- * src/inject/target_env.py, without a rebuild and without a re-injection:
+ * The mode is read per record from the shim config store (/dev/shm/mib3shim.cfg,
+ * written by the boot scripts and the HMI mode watcher; the process
+ * environment is the fallback for the dev stick), so it can be changed between
+ * phone plugs without a rebuild and without a re-injection:
  *
  *   MIB3_SHIM_NAVTEXT=off       (default) hooks installed, nothing dropped
  *   MIB3_SHIM_NAVTEXT=filter    drop the event ids listed in ..._DROP
@@ -139,6 +141,35 @@ static nt_connect_fn g_real_connect;
 static nt_send_fn    g_real_send;
 static nt_close_fn   g_real_close;
 static volatile int  g_ready;
+
+/* Knob source.  The shim's glue (shim_navtext_glue.c) installs shim_config_get()
+ * here so the gate reads MIB3_SHIM_NAVTEXT / _DROP / _PATH from the in-process
+ * config store, which is populated from /dev/shm/mib3shim.cfg -- the file every
+ * boot script writes since the 2026-12-28 rewrite replaced target_env.py.  With
+ * no lookup installed (the host bench) getenv() is the only source, and even
+ * with one installed shim_config_get() still falls back to getenv() for the
+ * dev-stick flow. */
+typedef int (*nt_knob_fn)(const char *key, char *out, unsigned long cap);
+static nt_knob_fn g_knob_lookup;
+
+void mib3_navtext_set_knob_lookup(nt_knob_fn lookup)
+{
+  g_knob_lookup = lookup;
+}
+
+static int nt_knob(const char *key, char *out, unsigned long cap)
+{
+  char *v;
+  int i = 0;
+  if (!out || cap == 0) return 0;
+  out[0] = 0;
+  if (g_knob_lookup && g_knob_lookup(key, out, cap) && out[0]) return 1;
+  v = getenv(key);
+  if (!v || !v[0]) return 0;
+  while (v[i] && (unsigned long)i < cap - 1){ out[i] = v[i]; i++; }
+  out[i] = 0;
+  return 1;
+}
 
 #define NT_MAX_FD 8
 
@@ -376,11 +407,12 @@ void mib3_navtext_install(void (*log)(const char *),
   int first = 0;
   if (!g_ready){
     const char *p;
+    char pbuf[112];
     g_log = log;
     g_real_connect = c;
     g_real_send = s;
     g_real_close = cl;
-    p = getenv("MIB3_SHIM_NAVTEXT_PATH");
+    p = nt_knob("MIB3_SHIM_NAVTEXT_PATH", pbuf, (unsigned long)sizeof(pbuf)) ? pbuf : 0;
     if (!p || !p[0]) p = "/tmp/Simple_Socket";
     nt_copy(g_path, p, (int)sizeof(g_path));
     g_path_len = nt_len(g_path);
@@ -396,13 +428,16 @@ void mib3_navtext_install(void (*log)(const char *),
 }
 
 /* ==========================================================================
- * configuration, read live so that target_env.py can change it between phone
- * plugs
+ * configuration, read live so a knob change takes effect on the next record.
+ * The shim glue installs shim_config_get() as the source (it reads the
+ * in-process store populated from /dev/shm/mib3shim.cfg, then falls back to
+ * the process environment); the host bench installs nothing, so getenv() is
+ * the only source there.
  * ========================================================================*/
 int mib3_navtext_mode(void)
 {
-  char *v = getenv("MIB3_SHIM_NAVTEXT");
-  if (!v || !v[0]) return NT_MODE_OFF;
+  char v[32];
+  if (!nt_knob("MIB3_SHIM_NAVTEXT", v, (unsigned long)sizeof(v))) return NT_MODE_OFF;
   if (nt_eq(v, "0") || nt_eq(v, "off") || nt_eq(v, "no") || nt_eq(v, "none")) return NT_MODE_OFF;
   if (nt_eq(v, "capture") || nt_eq(v, "probe")) return NT_MODE_CAPTURE;
   if (nt_eq(v, "all") || nt_eq(v, "block") || nt_eq(v, "every")) return NT_MODE_ALL;
@@ -412,9 +447,10 @@ int mib3_navtext_mode(void)
 /* "100,101,102" -> the id list.  Re-parsed only when the string changes. */
 static void nt_drop_set(void)
 {
-  char *raw = getenv("MIB3_SHIM_NAVTEXT_DROP");
+  char rawbuf[96];
+  const char *raw = nt_knob("MIB3_SHIM_NAVTEXT_DROP", rawbuf, (unsigned long)sizeof(rawbuf))
+                  ? rawbuf : "100,101,102";
   int i;
-  if (!raw || !raw[0]) raw = "100,101,102";
   if (nt_eq(raw, g_drop_raw)) return;
   nt_copy(g_drop_raw, raw, (int)sizeof(g_drop_raw));
   g_ndrop = 0; g_drop_all = 0;

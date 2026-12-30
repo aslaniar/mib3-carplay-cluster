@@ -64,6 +64,15 @@ extern long mib3_navtext_send(int, const void *, unsigned long, int);
 extern int  mib3_navtext_close(int);
 extern int  mib3_navtext_mode(void);
 
+/* Optional knob source: the shim installs shim_config_get() here (see
+ * shim_navtext_glue.c) so MIB3_SHIM_NAVTEXT / _DROP / _PATH are read from
+ * /dev/shm/mib3shim.cfg, which is what every boot script writes since the
+ * 2026-12-28 rewrite. shim_config_get() still falls back to the read-only
+ * process environment. A null lookup leaves getenv() as the only source
+ * (the host bench). */
+extern void mib3_navtext_set_knob_lookup(
+    int (*lookup)(const char *key, char *outBuf, unsigned long outCap));
+
 /* the three call slots the injector repoints at these, never at connect/send/close */
 int  mib3_nt_connect(int descriptor, const void *address, unsigned int addressLength);
 long mib3_nt_send(int descriptor, const void *buffer, unsigned long length, int flags);

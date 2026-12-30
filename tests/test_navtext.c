@@ -38,6 +38,11 @@
 #define MIB3NAVTEXT_HOST 1
 #include "../src/shim/mib3navtext.c"   /* the shipping source, unchanged */
 
+/* The shim's config store, the same source the aarch64 shim compiles.  Included
+ * so the cfg -> gate path (the 2026-12-28 field fix) is driven for real. */
+#define SHIM_HOST_TEST 1
+#include "../src/shim/shim_config.c"
+
 /* The gate's function-pointer types are deliberately ABI-shaped (void *), so
  * the host's typed libc entry points are wrapped rather than cast.  A cast
  * would compile and could hide an ABI difference; a wrapper cannot. */
@@ -46,6 +51,14 @@ static int host_connect(int fd, const void *a, unsigned int l)
 static long host_send(int fd, const void *b, unsigned long n, int f)
 { return send(fd, b, (size_t)n, f); }
 static int host_close(int fd){ return close(fd); }
+
+/* The same two-line source shim_navtext_glue.c installs: reload the cfg file if
+ * it changed, then read through the store (which falls back to getenv()). */
+static int host_cfg_knob(const char *key, char *out, unsigned long cap)
+{
+  shim_config_load_if_changed();
+  return shim_config_get(key, out, cap);
+}
 
 static int failures;
 static int checks;
@@ -307,6 +320,39 @@ int main(int argc, char **argv)
   n = make_record(pkt, 102, 1, 24);
   ok(mib3_navtext_send(cfd, pkt, (unsigned long)n, 0) == n && read_record(conn, got, sizeof(got)) == n,
      "live knob: switching to off restores delivery on the next record");
+
+  /* 8b) the knob from the shim config store (the 2026-12-28 field fix) --- *
+   * Since the rewrite every boot script writes MIB3_SHIM_NAVTEXT to
+   * /dev/shm/mib3shim.cfg, not into the process environment.  Install the same
+   * shim_config_get() source the shim glue installs and require the gate to
+   * honour a cfg-only value, and a live cfg rewrite, with the env var unset. */
+  { char cfgp[160];
+    FILE *cf;
+    snprintf(cfgp, sizeof(cfgp), "%s.cfg", tmpl);
+    cf = fopen(cfgp, "w");
+    if (cf) { fprintf(cf, "MIB3_SHIM_NAVTEXT=filter\n"); fclose(cf); }
+    unsetenv("MIB3_SHIM_NAVTEXT");
+    unsetenv("MIB3_SHIM_NAVTEXT_DROP");
+    shim_config_reset_for_test();
+    shim_config_set_path_for_test(cfgp);
+    shim_config_load_if_changed();
+    mib3_navtext_set_knob_lookup(host_cfg_knob);
+    ok(mib3_navtext_mode() == NT_MODE_FILTER,
+       "cfg knob: MIB3_SHIM_NAVTEXT from the config store reaches the gate with no env");
+    n = make_record(pkt, 100, 1, 24);
+    ok(mib3_navtext_send(cfd, pkt, (unsigned long)n, 0) == n && read_record(conn, got, sizeof(got)) < 0,
+       "cfg knob: filter in the cfg drops record 100");
+    cf = fopen(cfgp, "w");
+    if (cf) { fprintf(cf, "MIB3_SHIM_NAVTEXT=off\n"); fclose(cf); }
+    ok(mib3_navtext_mode() == NT_MODE_OFF,
+       "cfg knob: a live cfg rewrite (filter -> off) is seen on the next read");
+    n = make_record(pkt, 100, 1, 24);
+    ok(mib3_navtext_send(cfd, pkt, (unsigned long)n, 0) == n && read_record(conn, got, sizeof(got)) == n,
+       "cfg knob: off in the cfg restores delivery");
+    mib3_navtext_set_knob_lookup(0);
+    shim_config_reset_for_test();
+    unlink(cfgp);
+  }
 
   /* 9) fd reuse after close ---------------------------------------------- */
   setenv("MIB3_SHIM_NAVTEXT", "filter", 1);

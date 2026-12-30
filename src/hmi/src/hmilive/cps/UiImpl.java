@@ -2,6 +2,7 @@ package hmilive.cps;
 
 import de.vw.mib.graphics.Color;
 import de.vw.mib.graphics.Color4b;
+import de.vw.mib.graphics.Insets;
 import de.vw.mib.graphics.image.Image;
 import de.vw.mib.graphics.image.ScaleImage;
 import de.vw.mib.timer.Invoker;
@@ -16,6 +17,7 @@ import de.vw.mib.widgets.models.*;
 import de.vw.mib.widgets.params.WidgetParams;
 import de.vw.mib.widgets.ui.WidgetUI;
 import de.vw.mib.view.internal.LocalViewHandlerFactory;
+import de.vw.mib.widgets.list.ListItemTransfer;
 import de.vw.mib.viewmanager.internal.ViewHandler;
 import de.vw.mib.app.framework.AppDefinition;
 
@@ -64,6 +66,7 @@ final class UiImpl {
     private static final int LIST_WINDOW_H = 549;
     private static final int BOX_OFF = 628, BOX_ON = 627;
     private static final int DISABLED_ALPHA = 102;   // VW native 0x66 disabled alpha
+    private static final int SECTION_H = 4 * ROW_STEP; // 364 px top padding for our 4 rows
 
     private final String tag = getClass().getPackage().getName();
     private String logPath = "/dev/shm/hmilive/cpsic.log";
@@ -80,7 +83,9 @@ final class UiImpl {
     private WidgetList list;                        // native list — NEVER mutated
     private ContainerModel listContainer;           // its parent Container: our rows live here
     private WidgetModel scroller;
-    private WidgetModel titleRow, enabledRow, modeRow, etaRow;  // rows appended after the native list
+    private WidgetModel titleRow, enabledRow, modeRow, etaRow;  // rows inserted as the first WidgetList items
+    private ListItemTransfer origTransfer;
+    private boolean transferProxyInstalled;
     private WidgetModel modeButton;                 // DropDownButton inside modeRow
     private WidgetModel dropContainer, dropDown, inactive;
     private final List<WidgetModel> items = new ArrayList<>();      // Off/Minimal/Full rows
@@ -94,8 +99,7 @@ final class UiImpl {
                 Thread t = new Thread(r, "cpsic-align"); t.setDaemon(true); return t;
             });
     private int alignTry;
-    private int contentBottom;      // y of first appended row in list-content coordinates
-    private int extendedMax = -1;
+
 
     // donor templates: detached clones of the SYSTEM_SETUP_MAIN widgets, captured
     // the first time that view is reachable (current view OR cached handler).
@@ -218,6 +222,7 @@ final class UiImpl {
         if (titleD == null || list == null) throw new IllegalStateException("host donors missing title=" + titleD + " list=" + list);
         listContainer = (ContainerModel) list.getParent();
         scroller = byName(list, "Scrollbar");
+        restoreNativeListState();  // undo padding/overlay/injected state left by older experimental builds
 
         // strip previous CPS widgets from the list container too (when re-attached over an old build)
         try {
@@ -241,13 +246,8 @@ final class UiImpl {
         }
 
         items.clear(); itemBoxes.clear(); boxOn.clear(); boxOff.clear(); clickArm.clear();
-        int vpHeight = list.getViewport() != null ? list.getViewport().height : LIST_WINDOW_H;
-        int nativeCount = list.get_itemCount();
-        contentBottom = (nativeCount > 0 ? (nativeCount - 1) * ROW_STEP + ROW_H : 0);
-        extendedMax = contentBottom + 3 * ROW_STEP + ROW_H - vpHeight;   // title + enabled + mode + eta
-        log.log("geometry: native itemCount=" + nativeCount + " max=" + list.getMaximum()
-                + " vp=" + list.getViewport() + " contentBottom=" + contentBottom
-                + " extendedMax=" + extendedMax);
+        log.log("geometry: native itemCount=" + list.get_itemCount() + " max=" + list.getMaximum()
+                + " vp=" + list.getViewport() + " listY=" + list.get_y() + " listH=" + list.get_height());
 
         // ---- section title row "Carplay Settings" (host page's own title donor)
         titleRow = clone(titleD, "CPS_TitleRow");
@@ -267,34 +267,25 @@ final class UiImpl {
         buildEtaRow();
         applyEnabled();
 
-        // ---- attach section rows into the list container (never the list itself)
-        WidgetModel[] ctn0 = listContainer.getChildren();
+        // ---- insert our 4 rows as the first real list items in WidgetList
         try {
-            List<WidgetModel> ctn = new ArrayList<>(Arrays.asList(ctn0));
-            ctn.removeIf(this::isCps);
-            int afterList = 0;
-            for (int i = 0; i < ctn.size(); i++) if (ctn.get(i) == list) { afterList = i + 1; break; }
-            int insert = afterList;
-            ctn.add(insert++, titleRow);
-            ctn.add(insert++, enabledRow);
-            ctn.add(insert++, modeRow);
-            ctn.add(insert++, etaRow);
-            listContainer.setChildren(ctn.toArray(new WidgetModel[0]));
+            prepareListRow(titleRow);
+            prepareListRow(enabledRow);
+            prepareListRow(modeRow);
+            prepareListRow(etaRow);
+            insertRowsIntoList();
 
             List<WidgetModel> next = new ArrayList<>(Arrays.asList(v.getChildren()));
             next.removeIf(this::isCps);
             next.add(dropContainer);           // LAST -> topmost overlay
             v.setChildren(next.toArray(new WidgetModel[0]));
 
-            extendScroll();
-            followViewport();
-            try { list.removeAdjustmentListener(follow); } catch (Throwable ignored) { }
-            list.addAdjustmentListener(follow);
             v.invalidate();
             repaintAll();
             donorWaitLogged = false;
-            log.log("installed in " + HOST_VIEW + ": rows=4 contentBottom=" + contentBottom
-                    + " extendedMax=" + extendedMax + " list untouched (" + list.getChildren().length + " native rows)");
+            log.log("installed in " + HOST_VIEW + ": Carplay rows inserted as first list items; itemCount="
+                    + list.get_itemCount() + " max=" + list.getMaximum() + " vp=" + list.getViewport()
+                    + " listChildren=" + list.getChildren().length + " scrollType=" + list.get_scrollTypeTouch());
         } catch (Throwable t) {
             log.log("attach failed: " + stack(t));
             try { restoreNow(); } catch (Throwable t2) { log.log("self-heal failed: " + stack(t2)); }
@@ -439,7 +430,7 @@ final class UiImpl {
         WidgetModel[] en = Arrays.copyOf(ek, ek.length + 1); en[ek.length] = glow;
         ((ContainerModel) btn).setChildren(en);
         place(glow, 20, 21, 52, 52);
-        place(enabledRow, ROW_X, 0, ROW_W, ROW_H);
+        place(enabledRow, ROW_X, ROW_STEP, ROW_W, ROW_H);
         click(enabledRow, () -> { log.log("EVENT enabled tapped"); toggleEnabled(); });
     }
 
@@ -462,7 +453,7 @@ final class UiImpl {
         ddList.set_itemCount(3);
 
         armRow(modeRow, null);
-        place(modeRow, ROW_X, 0, ROW_W, ROW_H);
+        place(modeRow, ROW_X, 2 * ROW_STEP, ROW_W, ROW_H);
         place(dropContainer, 0, 0, 1280, 640);
         dropContainer.set_visible(true);
         initWidget(dropContainer);   // MUST precede configureDropdown
@@ -493,7 +484,7 @@ final class UiImpl {
         WidgetModel[] en = Arrays.copyOf(ek, ek.length + 1); en[ek.length] = etaGlow;
         ((ContainerModel) etaBtn).setChildren(en);
         place(etaGlow, 20, 21, 52, 52);
-        place(etaRow, ROW_X, 0, ROW_W, ROW_H);
+        place(etaRow, ROW_X, 3 * ROW_STEP, ROW_W, ROW_H);
         click(etaRow, () -> { log.log("EVENT eta tapped"); toggleEta(); });
     }
 
@@ -542,36 +533,195 @@ final class UiImpl {
         } catch (Throwable t) { log.log("armModeButtonEvents: " + t); }
     }
 
-    // -------------------------------------------------------------- host scroll
+    // --------------------------------------------------- real list-row insert
+    // The WidgetList owns the rows: listItemsAll/listItems templates + LUT.
+    // We insert our 4 ListItems as the first children/templates, each with
+    // existence count 1 and transfer disabled (they have no CloneData), then
+    // let the list rebuild and validate its own LUT, clones, positions and
+    // scroll range.
 
-    private final de.vw.mib.widgets.event.AdjustmentListener follow = new de.vw.mib.widgets.event.AdjustmentListener() {
-        public void adjustmentValueChanged(de.vw.mib.widgets.interfaces.Adjustable a, int type) {
-            followViewport();
+    private static final int FULL_VALIDATE_FLAGS = -1 & ~262144; // all except expand-delayer bit
+
+    private final class CpsTransferProxy implements ListItemTransfer {
+        public boolean transferData(ListItemModel item, int p1, int p2) {
+            try {
+                if (item != null) {
+                    String n = item.get_name();
+                    if (n != null && n.startsWith("CPS_")) return true; // our rows: no model transfer needed
+                }
+            } catch (Throwable ignored) { }
+            try {
+                if (origTransfer != null) return origTransfer.transferData(item, p1, p2);
+            } catch (Throwable t) { }
+            return true;
         }
-    };
-
-    private void extendScroll() {
-        try {
-            if (list.getMaximum() != extendedMax) list.setMaximum(extendedMax);
-        } catch (Throwable t) { log.log("extendScroll: " + t); }
     }
 
-    private void followViewport() {
+    private void installTransferProxy() {
         try {
-            de.vw.mib.graphics.Rectangle vp = list.getViewport();
-            int scroll = vp != null ? vp.y : 0;
-            placeRow(titleRow, contentBottom - scroll);
-            placeRow(enabledRow, contentBottom + ROW_STEP - scroll);
-            placeRow(modeRow, contentBottom + 2 * ROW_STEP - scroll);
-            placeRow(etaRow, contentBottom + 3 * ROW_STEP - scroll);
-        } catch (Throwable t) { log.log("followViewport: " + t); }
+            if (list == null) return;
+            Object cur = list.getListItemTransfer();
+            if (cur instanceof CpsTransferProxy) return;
+            if (cur instanceof ListItemTransfer) origTransfer = (ListItemTransfer) cur;
+            list.setListItemTransfer(new CpsTransferProxy());
+            transferProxyInstalled = true;
+        } catch (Throwable t) { log.log("installTransferProxy: " + t); }
     }
 
-    private void placeRow(WidgetModel w, int y) {
-        if (w == null) return;
-        w.set_y(y);
-        boolean inWindow = y + ROW_H > 0 && y < LIST_WINDOW_H;
-        if (inWindow != w.is_visible()) w.set_visible(inWindow);
+    private void removeTransferProxy() {
+        try {
+            if (list != null && list.getListItemTransfer() instanceof CpsTransferProxy) {
+                if (origTransfer != null) list.setListItemTransfer(origTransfer);
+            }
+        } catch (Throwable t) { log.log("removeTransferProxy: " + t); }
+        transferProxyInstalled = false;
+    }
+
+    private void prepareListRow(WidgetModel row) {
+        try {
+            if (row instanceof ListItemModel) {
+                ListItemModel m = (ListItemModel) row;
+                m.set_existenceFlags(new boolean[]{true});
+                m.setTransferEnabled(false);
+                m.setDataInvalid(false);
+                m.setAssigned(true);
+                m.setHelperItemClone(null);
+                m.setDragItemClone(null);
+                try { m.set_selectable(false); } catch (Throwable ignored) { }
+                try { m.set_lockable(true); } catch (Throwable ignored) { }
+                try { m.set_draggable(false); } catch (Throwable ignored) { }
+                try { m.setListItemControl(null); } catch (Throwable ignored) { }
+            }
+            row.set_visible(true);
+            row.set_enabled(true);
+            row.set_alpha(255);
+            row.set_availableInVariant(true);
+        } catch (Throwable t) { log.log("prepareListRow: " + t); }
+    }
+
+    private void resetValidationShadow() {
+        try {
+            Field f = Class.forName("de.vw.mib.widgets.AbstractTemplateList").getDeclaredField("validationShadow");
+            f.setAccessible(true);
+            int v = f.getInt(list);
+            if (v != 0) { f.setInt(list, 0); log.log("validationShadow reset from " + v); }
+        } catch (Throwable t) { log.log("resetValidationShadow: " + t); }
+    }
+
+    private void registerListItems() {
+        try {
+            Class<?> c = Class.forName("de.vw.mib.widgets.AbstractTemplateList");
+            Method m = c.getDeclaredMethod("registerListItemChangedHandler", WidgetModel[].class);
+            m.setAccessible(true);
+            m.invoke(list, (Object) list.getChildren());
+        } catch (Throwable t) { log.log("registerListItems: " + t); }
+    }
+
+    private void resetListLUT() {
+        try {
+            Class<?> c = Class.forName("de.vw.mib.widgets.AbstractTemplateList");
+            Method m = c.getDeclaredMethod("initListLUT");
+            m.setAccessible(true);
+            m.invoke(list);
+        } catch (Throwable t) { log.log("resetListLUT: " + t); }
+    }
+
+    private void fullValidate() {
+        try {
+            try { list.invalidateList(FULL_VALIDATE_FLAGS); } catch (Throwable ignored) { }
+            list.validateList();
+        } catch (Throwable t) { log.log("validateList: " + stack(t)); }
+    }
+
+    private boolean rowsInList() {
+        if (list == null) return false;
+        WidgetModel[] ch = list.getChildren();
+        for (WidgetModel r : new WidgetModel[]{titleRow, enabledRow, modeRow, etaRow}) {
+            if (r == null) return false;
+            boolean found = false;
+            for (WidgetModel c : ch) if (c == r) { found = true; break; }
+            if (!found) return false;
+        }
+        return true;
+    }
+
+    /** Insert the 4 rows at the front of the WidgetList template array and rebuild its LUT. */
+    private void insertRowsIntoList() {
+        try {
+            if (list == null) return;
+            WidgetModel[] cur = list.getChildren();
+            List<WidgetModel> next = new ArrayList<>();
+            next.add(titleRow); next.add(enabledRow); next.add(modeRow); next.add(etaRow);
+            for (WidgetModel c : cur) if (!isCps(c)) next.add(c);
+            list.setChildren(next.toArray(new WidgetModel[0]));
+            registerListItems();
+            installTransferProxy();
+            resetValidationShadow();
+            fullValidate();
+            try { list.performLayout(); } catch (Throwable ignored) { }
+            fullValidate();
+        } catch (Throwable t) { log.log("insertRowsIntoList: " + stack(t)); }
+    }
+
+    /** Remove any rows previously injected into the WidgetList children and restore native state. */
+    private void restoreNativeListState() {
+        try {
+            if (list == null) return;
+            // undo padding + scroll type from the padding-overlay experiment if still present
+            Insets p = list.get_padding();
+            if (p != null && p.top >= SECTION_H) {
+                list.set_padding(new Insets(p.top - SECTION_H, p.left, p.bottom, p.right));
+                if (list.get_scrollTypeTouch() == 2) list.set_scrollTypeTouch(0);
+                log.log("restored native padding/scrollType");
+            }
+            WidgetModel[] cur = list.getChildren();
+            List<WidgetModel> next = new ArrayList<>();
+            boolean any = false;
+            for (WidgetModel c : cur) { if (isCps(c)) any = true; else next.add(c); }
+            if (any) {
+                list.setChildren(next.toArray(new WidgetModel[0]));
+                registerListItems();
+                log.log("stripped injected rows from WidgetList children");
+            }
+            int origH = Math.max(ROW_H, listContainer.get_height() - 7);
+            boolean changed = false;
+            if (list.get_y() != 0) { list.set_y(0); changed = true; }
+            if (list.get_height() != origH) { list.set_height(origH); changed = true; }
+            WidgetModel mask = byName(list, "ListMask");
+            if (mask != null && mask.get_height() != origH) { mask.set_height(origH); changed = true; }
+            WidgetModel sb = byName(list, "Scrollbar");
+            if (sb != null) {
+                if (sb.get_height() != origH) { sb.set_height(origH); changed = true; }
+                WidgetModel bg = byName(sb, "Background");
+                if (bg != null && bg.get_height() != origH) { bg.set_height(origH); changed = true; }
+            }
+            resetValidationShadow();
+            if (any || changed) {
+                fullValidate();
+                try { list.performLayout(); } catch (Throwable ignored) { }
+                fullValidate();
+            }
+        } catch (Throwable t) { log.log("restoreNativeListState: " + stack(t)); }
+    }
+
+    private void removeRowsFromList() {
+        try {
+            if (list == null) return;
+            WidgetModel[] cur = list.getChildren();
+            List<WidgetModel> next = new ArrayList<>();
+            boolean any = false;
+            for (WidgetModel c : cur) { if (isCps(c)) any = true; else next.add(c); }
+            if (any) {
+                list.setChildren(next.toArray(new WidgetModel[0]));
+                registerListItems();
+                resetValidationShadow();
+                fullValidate();
+                try { list.performLayout(); } catch (Throwable ignored) { }
+                fullValidate();
+            }
+            restoreNativeListState();
+            removeTransferProxy();
+        } catch (Throwable t) { log.log("removeRowsFromList: " + stack(t)); }
     }
 
     // ----------------------------------------------------------- state
@@ -729,15 +879,11 @@ final class UiImpl {
                 if (ctnCps > 0) ctn.setChildren(kids.toArray(new WidgetModel[0]));
                 log.log("list container re-set: " + ctnCps + " ours removed, " + kids.size() + " native");
             }
-            try { wl.removeAdjustmentListener(follow); } catch (Throwable ignored) { }
-            try {
-                int vpHeight = wl.getViewport() != null ? wl.getViewport().height : LIST_WINDOW_H;
-                if (contentBottom > 0) wl.setMaximum(contentBottom - vpHeight);
-            } catch (Throwable ignored) { }
         }
+        removeRowsFromList();
         items.clear(); itemBoxes.clear(); titleRow = null; enabledRow = null; modeRow = null; etaRow = null;
         modeButton = null; dropContainer = null; dropDown = null; inactive = null;
-        enabledBox = null; etaBox = null; extendedMax = -1;
+        enabledBox = null; etaBox = null;
         v.invalidate();
         try {
             ((de.vw.mib.event.dispatcher.FrameworkEventDispatcher) dispatcher).createAndSubmitRepaintEvent();
@@ -803,8 +949,11 @@ final class UiImpl {
     private boolean healInPlace() {
         try {
             if (view == null || listContainer == null || titleRow == null || enabledRow == null || modeRow == null || etaRow == null) return false;
-            if (titleRow.getParent() != listContainer || enabledRow.getParent() != listContainer
-                    || modeRow.getParent() != listContainer || etaRow.getParent() != listContainer) return false;
+            if (!rowsInList()) {
+                insertRowsIntoList();
+            }
+            if (titleRow.getParent() != list || enabledRow.getParent() != list
+                    || modeRow.getParent() != list || etaRow.getParent() != list) return false;
             if (dropContainer == null || dropContainer.getParent() != view) return false;
             if (!(modeButton instanceof DropDownButtonModel)
                     || ((DropDownButtonModel) modeButton).get_dropDownRef() != dropDown) return false;
@@ -815,8 +964,7 @@ final class UiImpl {
             for (WidgetModel it : items) fixListItem((ListItem) it);
             rearmClicks();
             reassertContent();
-            extendScroll();
-            followViewport();
+            ensureListInserted();
             repaintAll();
             if (!damaged(view)) {
                 log.log("watchdog: healed in place (no rebuild)");
@@ -826,10 +974,21 @@ final class UiImpl {
         } catch (Throwable t) { log.log("healInPlace: " + stack(t)); return false; }
     }
 
+    private void ensureListInserted() {
+        try {
+            prepareListRow(titleRow); prepareListRow(enabledRow);
+            prepareListRow(modeRow); prepareListRow(etaRow);
+            installTransferProxy();
+            if (!rowsInList()) {
+                insertRowsIntoList();
+                repaintAll();
+            }
+        } catch (Throwable t) { log.log("ensureListInserted: " + t); }
+    }
+
     private void ensurePositions() {
         try {
-            extendScroll();
-            followViewport();
+            ensureListInserted();
             applyTicks();
             applyEta();
             if (dropDown != null && dropDown.is_visible()) alignDropdown();
@@ -862,8 +1021,7 @@ final class UiImpl {
 
     private boolean damaged(View cur) {
         if (cur != view || titleRow == null || enabledRow == null || modeRow == null || etaRow == null || listContainer == null) return true;
-        if (titleRow.getParent() != listContainer || enabledRow.getParent() != listContainer
-                || modeRow.getParent() != listContainer || etaRow.getParent() != listContainer) return true;
+        if (!rowsInList()) return true;
         if (dropContainer == null || dropContainer.getParent() != view) return true;
         if (!((ListItem) titleRow).isAssigned() || !((ListItem) enabledRow).isAssigned()
                 || !((ListItem) modeRow).isAssigned() || !((ListItem) etaRow).isAssigned()) return true;

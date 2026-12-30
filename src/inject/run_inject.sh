@@ -29,7 +29,7 @@ STICK="$(cd "$(dirname "$0")" && pwd)"
 # `bash tests/run_ppid.sh` must pass with 0 failures.
 # The fence exists because a stale shim on this unit looks healthy from every
 # counter, so an md5 mismatch aborts before anything is persisted.
-WANT_MD5=c95d43f4664874789aaa4e7c2afa10ea
+WANT_MD5=792a0d278eb82a58c50689acf9d95658
 # DELIBERATE VALIDATION ESCAPE: set MIB3_SHIP_NEW_MD5=<md5> to inject a build
 # that has not run on the car yet.  It must be stated, never implied.
 if [ -n "${MIB3_SHIP_NEW_MD5:-}" ]; then
@@ -117,16 +117,18 @@ echo "[*] OPTIONAL live knobs (no rebuild, between phone plugs):"
 echo "      /usr/bin/python $STICK/target_env.py $CP MIB3_SHIM_ADD=0"
 echo "      /usr/bin/python $STICK/target_env.py $CP MIB3_SHIM_INFO=0"
 echo "      /usr/bin/python $STICK/target_env.py $CP MIB3_SHIM_GATE=1"
-echo "      /usr/bin/python $STICK/target_env.py $CP MIB3_SHIM_NAVTEXT=capture   # probe: log the nav records, drop nothing"
-echo "      /usr/bin/python $STICK/target_env.py $CP MIB3_SHIM_NAVTEXT=filter    # drop them (the kit's default)"
-echo "      /usr/bin/python $STICK/target_env.py $CP MIB3_SHIM_NAVTEXT=off       # REVERT: the bands come back"
+echo "    the nav-text gate knob lives in /dev/shm/mib3shim.cfg and is reloaded per record:"
+echo "      sed -i 's/^MIB3_SHIM_NAVTEXT=.*/MIB3_SHIM_NAVTEXT=capture/' /dev/shm/mib3shim.cfg   # probe: log records, drop nothing"
+echo "      sed -i 's/^MIB3_SHIM_NAVTEXT=.*/MIB3_SHIM_NAVTEXT=filter/'  /dev/shm/mib3shim.cfg   # drop them (the kit's default)"
+echo "      sed -i 's/^MIB3_SHIM_NAVTEXT=.*/MIB3_SHIM_NAVTEXT=off/'     /dev/shm/mib3shim.cfg   # REVERT: the bands come back"
+echo "    (target_env.py MIB3_SHIM_NAVTEXT=... also works while the cfg has no such key)"
 echo "      /usr/bin/python $STICK/target_env.py $CP MIB3_SHIM_PPID=off          # REVERT: the stock PPID comes back on the next plug"
 echo "    or live, with no replug, over the control inbox (/dev/shm/mib3zoom.sock):"
 echo "      printf 'ppid\\n'          | nc -U /dev/shm/mib3zoom.sock   # the state line"
 echo "      printf 'ppid off\\n'      | nc -U /dev/shm/mib3zoom.sock   # restore the original bytes"
 echo "      printf 'ppid on\\n'       | nc -U /dev/shm/mib3zoom.sock   # re-apply the default target"
-echo "    The gate proves itself in the log with:  'cluster/navtext: armed fd=<n>'"
-echo "    and then one 'cluster/navtext: DROP evt=1NN' per record it dropped."
+echo "    The gate proves itself in the log with:  'navigation-text: armed fd=<n>'"
+echo "    and then one 'navigation-text: DROP evt=1NN' per record it dropped."
 echo "    The PPID patch proves itself with:  '[mib3shim] ppid: patched site1 ...'"
 echo "    and the one-line state:  '[mib3shim] ppid: state: knob=... applied=...'."
 echo

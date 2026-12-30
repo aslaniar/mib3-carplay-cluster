@@ -23,6 +23,8 @@
 #       technology and an unknown id all still reach the listener (fail-open)
 #   N5  live knob: MIB3_SHIM_NAVTEXT is read per record, so off restores
 #       delivery on the next record
+#   N5b the knob from the shim config store (/dev/shm/mib3shim.cfg) reaches the
+#       gate with the env var unset, and a live cfg rewrite is followed
 #   N6  fd safety: close() forgets the fd, and a reused fd number is not dropped
 #   N7  mid-session adoption: a socket connected before injection is found
 #   N8  the aarch64 shim builds, exports the three hooks, and does not export
@@ -145,6 +147,13 @@ echo
 echo "############ N12: the kit carries the knob and this pin ############"
 chk N12a_kit_sets_knob "$(grep -q 'MIB3_SHIM_NAVTEXT=filter' "$KIT/pathb_daemon.sh" && echo 1 || echo 0)" \
     "pathb_daemon.sh sets the gate"
+# the boot scripts write the knob to /dev/shm/mib3shim.cfg; the gate must read
+# it from the config store (the 2026-12-28 field regression: cfg-only knob was
+# invisible to the env-only gate).  N3-N7's cfg-knob checks cover the gate side.
+chk N12g_gate_reads_cfg "$( { grep -q 'mib3_navtext_set_knob_lookup' "$SHIMDIR/shim_navtext_glue.c" \
+                           && grep -q 'shim_config_get' "$SHIMDIR/shim_navtext_glue.c" \
+                           && $READELF --dyn-syms "$BIN/mib3shim.so" | grep -q 'mib3_navtext_set_knob_lookup'; } && echo 1 || echo 0)" \
+    "the glue wires the shim config store into the nav-text gate"
 chk N12b_safe_area "$(grep -q 'MIB3_SHIM_VA_INITIAL=2' "$KIT/pathb_daemon.sh" && echo 1 || echo 0)" \
     "pathb_daemon.sh sets the tuned safe area"
 chk N12f_safe_box "$( { grep -q 'MIB3_SHIM_VA2=0,0,1280,480,0,10,1280,400' "$KIT/pathb_daemon.sh" \
