@@ -104,7 +104,7 @@ final class UiImpl {
     // donor templates: detached clones of the SYSTEM_SETUP_MAIN widgets, captured
     // the first time that view is reachable (current view OR cached handler).
     private WidgetModel tplRow, tplGlow, tplDropRow, tplDropCtn;
-    private boolean donorCaptured, donorWaitLogged, offscreenLogged;
+    private boolean donorCaptured, donorWaitLogged, offscreenLogged, quoteFixLogged;
 
     private boolean clusterEnabled = true;
     private String mode = "off";
@@ -280,6 +280,7 @@ final class UiImpl {
             next.add(dropContainer);           // LAST -> topmost overlay
             v.setChildren(next.toArray(new WidgetModel[0]));
 
+            fixStockQuoteTitle();
             v.invalidate();
             repaintAll();
             donorWaitLogged = false;
@@ -991,6 +992,7 @@ final class UiImpl {
             ensureListInserted();
             applyTicks();
             applyEta();
+            fixStockQuoteTitle();
             if (dropDown != null && dropDown.is_visible()) alignDropdown();
         } catch (Throwable ignored) { }
     }
@@ -1005,6 +1007,22 @@ final class UiImpl {
         }
     }
 
+    private void fixStockQuoteTitle() {
+        try {
+            if (view == null) return;
+            WidgetModel t = byName(view, "ActiveInfoDisplay_Tiitle");
+            if (!(t instanceof TextAreaModel)) return;
+            String s = ((TextAreaModel) t).get_text();
+            if (s == null || s.length() == 0) return;
+            char c0 = s.charAt(0);
+            if (c0 == '\"' || c0 == '\'' || c0 == '\u201C' || c0 == '\u201D') {
+                String fixed = s.substring(1);
+                ((TextAreaModel) t).set_text(fixed);
+                if (!quoteFixLogged) { quoteFixLogged = true; log.log("fixed stock quote in ActiveInfoDisplay_Tiitle -> " + fixed); }
+            }
+        } catch (Throwable t) { log.log("fixStockQuoteTitle: " + t); }
+    }
+
     private void reassertContent() {
         try {
             setText(byName(titleRow, "MFAContent_Tiitle"), SECTION_TITLE);
@@ -1016,6 +1034,7 @@ final class UiImpl {
             applyTicks();
             applyEta();
             applyEnabled();
+            fixStockQuoteTitle();
         } catch (Throwable t) { log.log("reassertContent: " + t); }
     }
 
