@@ -13,6 +13,8 @@ import de.vw.mib.widgets.WidgetList;
 import de.vw.mib.widgets.controller.DefaultDropDownButtonController;
 import de.vw.mib.widgets.controller.WidgetController;
 import de.vw.mib.widgets.event.OutEventAdapter;
+import de.vw.mib.widgets.interfaces.WidgetCloneFactory;
+import de.vw.mib.widgets.interfaces.WidgetCloneable;
 import de.vw.mib.widgets.models.*;
 import de.vw.mib.widgets.params.WidgetParams;
 import de.vw.mib.widgets.ui.WidgetUI;
@@ -83,8 +85,9 @@ final class UiImpl {
     private WidgetList list;                        // native list — NEVER mutated
     private ContainerModel listContainer;           // its parent Container: our rows live here
     private WidgetModel scroller;
-    private WidgetModel titleRow, enabledRow, modeRow, etaRow;  // rows inserted as the first WidgetList items
+    private WidgetModel titleRow, enabledRow, modeRow, etaRow;  // CpsListItem rows inserted as the first WidgetList items
     private ListItemTransfer origTransfer;
+    private WidgetCloneFactory origCloneFactory;
     private boolean transferProxyInstalled;
     private WidgetModel modeButton;                 // DropDownButton inside modeRow
     private WidgetModel dropContainer, dropDown, inactive;
@@ -250,7 +253,7 @@ final class UiImpl {
                 + " vp=" + list.getViewport() + " listY=" + list.get_y() + " listH=" + list.get_height());
 
         // ---- section title row "Carplay Settings" (host page's own title donor)
-        titleRow = clone(titleD, "CPS_TitleRow");
+        titleRow = cloneAsCpsRow(titleD, "CPS_TitleRow");
         initWidget(titleRow);
         fixListItem((ListItem) titleRow);
         titleRow.set_visible(true); titleRow.set_enabled(true); titleRow.set_alpha(255); titleRow.set_availableInVariant(true);
@@ -411,7 +414,7 @@ final class UiImpl {
 
     /** Master "Cluster map" toggle row: same native checkbox anatomy as the ETA row. */
     private void buildToggleRow() throws Exception {
-        enabledRow = clone(tplRow, "CPS_EnabledRow");
+        enabledRow = cloneAsCpsRow(tplRow, "CPS_EnabledRow");
         armRow(enabledRow, ENABLED_ROW_LABEL);
         WidgetModel lbl = byName(enabledRow, "TextLabel");
         if (lbl != null) { lbl.set_x(92); lbl.set_width(640); }
@@ -437,7 +440,7 @@ final class UiImpl {
 
     /** EXACT cps dropdown: clone ListItemUnmountSafely + DropDown_Unmount as a pair. */
     private void buildDropdown() throws Exception {
-        WidgetModel[] pair = clonePair(tplDropRow, "CPS_ModeRow", tplDropCtn, "CPS_DropDownContainer");
+        WidgetModel[] pair = clonePairAsCpsRow(tplDropRow, "CPS_ModeRow", tplDropCtn, "CPS_DropDownContainer");
         modeRow = pair[0]; dropContainer = pair[1];
         modeButton = find(modeRow, w -> w instanceof DropDownButtonModel);
         dropDown = find(dropContainer, w -> w instanceof DropDownModel);
@@ -463,7 +466,7 @@ final class UiImpl {
 
     /** EXACT cps ETA row: ListItemDisplay clone + ImageGlowContainer checkbox. */
     private void buildEtaRow() throws Exception {
-        etaRow = clone(tplRow, "CPS_EtaRow");
+        etaRow = cloneAsCpsRow(tplRow, "CPS_EtaRow");
         armRow(etaRow, ETA_ROW_LABEL);
         WidgetModel etaLabel = byName(etaRow, "TextLabel");
         etaLabel.set_x(92); etaLabel.set_width(600);
@@ -536,46 +539,197 @@ final class UiImpl {
 
     // --------------------------------------------------- real list-row insert
     // The WidgetList owns the rows: listItemsAll/listItems templates + LUT.
-    // We insert our 4 ListItems as the first children/templates, each with
-    // existence count 1 and transfer disabled (they have no CloneData), then
-    // let the list rebuild and validate its own LUT, clones, positions and
-    // scroll range.
+    // Our 4 rows are CpsListItem subclasses of ListItem so they participate
+    // cleanly in the full ViewHandler lifecycle (deActivate -> deInit ->
+    // teardown -> setup -> init -> activate -> paint):
+    //   1. isTransferEnabled() always returns false -> CloneDataListItemTransfer
+    //      never touches them even after teardown+setup resets listItemTransfer.
+    //   2. init(ViewModel) wraps the parent WidgetList's WidgetCloneFactory in
+    //      CpsCloneFactoryProxy BEFORE AbstractTemplateList.init() creates its
+    //      DefaultListLUT and runs validateListImmediately(), so createClones()
+    //      gets a real non-null CpsHelperItem instead of NPEing in ViewHandlerImpl
+    //      and activate() never dereferences a null helperItemClone.
+    //   3. activate() synchronously re-arms button listeners and UI state on
+    //      frame 0 of view re-entry.
 
     private static final int FULL_VALIDATE_FLAGS = -1 & ~262144; // all except expand-delayer bit
 
-    private final class CpsTransferProxy implements ListItemTransfer {
-        public boolean transferData(ListItemModel item, int p1, int p2) {
-            try {
-                if (item != null) {
-                    String n = item.get_name();
-                    if (n != null && n.startsWith("CPS_")) return true; // our rows: no model transfer needed
-                }
-            } catch (Throwable ignored) { }
-            try {
-                if (origTransfer != null) return origTransfer.transferData(item, p1, p2);
-            } catch (Throwable t) { }
-            return true;
+    private final class CpsListItem extends ListItem {
+        @Override
+        public boolean isTransferEnabled() {
+            return false;
+        }
+
+        @Override
+        public void init(ViewModel v) {
+            super.init(v);
+            setTransferEnabled(false);
+            setDataInvalid(false);
+            try { set_selectable(false); } catch (Throwable ignored) { }
+            try { set_lockable(true); } catch (Throwable ignored) { }
+            try { set_draggable(false); } catch (Throwable ignored) { }
+            try { setListItemControl(null); } catch (Throwable ignored) { }
+            WidgetModel p = getParent();
+            if (p instanceof WidgetList) {
+                installCloneFactoryProxy((WidgetList) p, false);
+            }
+            if (this == titleRow && dispatcher instanceof Invoker) {
+                ((Invoker) dispatcher).invoke(UiImpl.this::onViewActivatedSync);
+            }
+        }
+
+        @Override
+        public void activate() {
+            super.activate();
+            if (this == titleRow) {
+                onViewActivated();
+            }
         }
     }
 
-    private void installTransferProxy() {
-        try {
-            if (list == null) return;
-            Object cur = list.getListItemTransfer();
-            if (cur instanceof CpsTransferProxy) return;
-            if (cur instanceof ListItemTransfer) origTransfer = (ListItemTransfer) cur;
-            list.setListItemTransfer(new CpsTransferProxy());
-            transferProxyInstalled = true;
-        } catch (Throwable t) { log.log("installTransferProxy: " + t); }
+    private final class CpsHelperItem extends ListItem {
+        @Override
+        public boolean isTransferEnabled() {
+            return false;
+        }
     }
 
-    private void removeTransferProxy() {
-        try {
-            if (list != null && list.getListItemTransfer() instanceof CpsTransferProxy) {
-                if (origTransfer != null) list.setListItemTransfer(origTransfer);
+    private final class CpsCloneFactoryProxy implements WidgetCloneFactory {
+        final WidgetCloneFactory delegate;
+
+        CpsCloneFactoryProxy(WidgetCloneFactory delegate) {
+            this.delegate = delegate;
+        }
+
+        public WidgetCloneable createWidgetCloneable(WidgetCloneable original) {
+            if (original instanceof ListItem && isCps((WidgetModel) original)) {
+                return createCpsHelperClone((ListItem) original);
             }
-        } catch (Throwable t) { log.log("removeTransferProxy: " + t); }
-        transferProxyInstalled = false;
+            return delegate != null ? delegate.createWidgetCloneable(original) : null;
+        }
+
+        public void destroyWidgetCloneable(WidgetCloneable clone) {
+            if (clone instanceof CpsHelperItem || (clone instanceof WidgetModel && isCps((WidgetModel) clone))) {
+                return; // synthetic CPS clone: never hand to ViewHandlerImpl
+            }
+            if (delegate != null) delegate.destroyWidgetCloneable(clone);
+        }
+    }
+
+    private boolean quietClone;
+
+    private ListItem createCpsHelperClone(ListItem master) {
+        quietClone = true;
+        try {
+            CpsHelperItem h = new CpsHelperItem();
+            IdentityHashMap<WidgetModel, WidgetModel> m = new IdentityHashMap<>();
+            m.put(master, h);
+            h.init(params(master, m), "CPS_Helper_" + master.get_name(), 0);
+            h.setChildren(new WidgetModel[0]);
+            WidgetUI ui = master.getUI();
+            if (ui != null) {
+                try { h.setUI((WidgetUI) ui.getClass().getDeclaredConstructor().newInstance()); } catch (Throwable ignored) { }
+            }
+            WidgetController c = master.getController();
+            if (c != null) {
+                try { h.setController((WidgetController) c.getClass().getDeclaredConstructor().newInstance()); } catch (Throwable ignored) { }
+            }
+            try { h.set_selectable(false); } catch (Throwable ignored) { }
+            try { h.set_draggable(false); } catch (Throwable ignored) { }
+            try { h.set_lockable(true); } catch (Throwable ignored) { }
+            h.setTransferEnabled(false);
+            h.setDataInvalid(false);
+            return h;
+        } catch (Throwable t) {
+            log.log("createCpsHelperClone: " + stack(t));
+            return null;
+        } finally {
+            quietClone = false;
+        }
+    }
+
+    private WidgetCloneFactory unwrapCloneFactory(WidgetCloneFactory f) {
+        while (f != null && "CpsCloneFactoryProxy".equals(f.getClass().getSimpleName())) {
+            Object inner = field(f, "delegate");
+            if (inner instanceof WidgetCloneFactory) f = (WidgetCloneFactory) inner;
+            else break;
+        }
+        return f;
+    }
+
+    private void installCloneFactoryProxy(WidgetList wl, boolean patchExistingLut) {
+        try {
+            if (wl == null) return;
+            WidgetCloneFactory cur = wl.getWidgetCloneFactory();
+            if (cur instanceof CpsCloneFactoryProxy) {
+                if (patchExistingLut) patchLutCloneFactory(wl, cur);
+                return;
+            }
+            WidgetCloneFactory orig = unwrapCloneFactory(cur);
+            if (orig == null) return;
+            origCloneFactory = orig;
+            CpsCloneFactoryProxy proxy = new CpsCloneFactoryProxy(orig);
+            Field f = Class.forName("de.vw.mib.widgets.AbstractTemplateList").getDeclaredField("widgetCloneFactory");
+            f.setAccessible(true);
+            f.set(wl, proxy);
+            if (patchExistingLut) patchLutCloneFactory(wl, proxy);
+        } catch (Throwable t) { log.log("installCloneFactoryProxy: " + t); }
+    }
+
+    private void patchLutCloneFactory(WidgetList wl, WidgetCloneFactory proxy) {
+        try {
+            Object lut = fieldInHierarchy(wl, "listLUT");
+            if (lut == null) return;
+            Field f = Class.forName("de.vw.mib.widgets.list.lut.AbstractListLUT").getDeclaredField("widgetCloneFactory");
+            f.setAccessible(true);
+            f.set(lut, proxy);
+        } catch (Throwable t) { log.log("patchLutCloneFactory: " + t); }
+    }
+
+    private void removeCloneFactoryProxy() {
+        try {
+            if (list == null) return;
+            WidgetCloneFactory cur = list.getWidgetCloneFactory();
+            WidgetCloneFactory orig = unwrapCloneFactory(cur);
+            if (cur != orig) {
+                Field f = Class.forName("de.vw.mib.widgets.AbstractTemplateList").getDeclaredField("widgetCloneFactory");
+                f.setAccessible(true);
+                f.set(list, orig);
+                patchLutCloneFactory(list, orig);
+            }
+        } catch (Throwable t) { log.log("removeCloneFactoryProxy: " + t); }
+    }
+
+    private void unwrapForeignTransferProxy() {
+        try {
+            if (list == null) return;
+            ListItemTransfer cur = list.getListItemTransfer();
+            if (cur != null && "CpsTransferProxy".equals(cur.getClass().getSimpleName())) {
+                Object outer = field(cur, "this$0");
+                Object orig = outer != null ? field(outer, "origTransfer") : null;
+                if (orig instanceof ListItemTransfer) {
+                    list.setListItemTransfer((ListItemTransfer) orig);
+                    log.log("unwrapped previous build's CpsTransferProxy");
+                }
+            }
+        } catch (Throwable t) { log.log("unwrapForeignTransferProxy: " + t); }
+    }
+
+    private void onViewActivatedSync() {
+        try {
+            if (view == null) return;
+            for (WidgetModel it : items) fixListItem((ListItem) it);
+            rearmClicks();
+            reassertContent();
+            repaintAll();
+        } catch (Throwable t) { log.log("onViewActivatedSync: " + stack(t)); }
+    }
+
+    private void onViewActivated() {
+        onViewActivatedSync();
+        if (dispatcher instanceof Invoker) {
+            ((Invoker) dispatcher).invoke(this::onViewActivatedSync);
+        }
     }
 
     private void prepareListRow(WidgetModel row) {
@@ -585,16 +739,12 @@ final class UiImpl {
                 m.set_existenceFlags(new boolean[]{true});
                 m.setTransferEnabled(false);
                 m.setDataInvalid(false);
-                m.setAssigned(true);
-                m.setHelperItemClone(null);
-                m.setDragItemClone(null);
                 try { m.set_selectable(false); } catch (Throwable ignored) { }
                 try { m.set_lockable(true); } catch (Throwable ignored) { }
                 try { m.set_draggable(false); } catch (Throwable ignored) { }
                 try { m.setListItemControl(null); } catch (Throwable ignored) { }
             }
             row.set_visible(true);
-            row.set_enabled(true);
             row.set_alpha(255);
             row.set_availableInVariant(true);
         } catch (Throwable t) { log.log("prepareListRow: " + t); }
@@ -650,17 +800,18 @@ final class UiImpl {
     private void insertRowsIntoList() {
         try {
             if (list == null) return;
+            installCloneFactoryProxy(list, true);
             WidgetModel[] cur = list.getChildren();
             List<WidgetModel> next = new ArrayList<>();
             next.add(titleRow); next.add(enabledRow); next.add(modeRow); next.add(etaRow);
             for (WidgetModel c : cur) if (!isCps(c)) next.add(c);
             list.setChildren(next.toArray(new WidgetModel[0]));
             registerListItems();
-            installTransferProxy();
             resetValidationShadow();
             fullValidate();
             try { list.performLayout(); } catch (Throwable ignored) { }
             fullValidate();
+            applyEnabled();
         } catch (Throwable t) { log.log("insertRowsIntoList: " + stack(t)); }
     }
 
@@ -668,6 +819,7 @@ final class UiImpl {
     private void restoreNativeListState() {
         try {
             if (list == null) return;
+            unwrapForeignTransferProxy();
             // undo padding + scroll type from the padding-overlay experiment if still present
             Insets p = list.get_padding();
             if (p != null && p.top >= SECTION_H) {
@@ -721,7 +873,7 @@ final class UiImpl {
                 fullValidate();
             }
             restoreNativeListState();
-            removeTransferProxy();
+            removeCloneFactoryProxy();
         } catch (Throwable t) { log.log("removeRowsFromList: " + stack(t)); }
     }
 
@@ -935,7 +1087,7 @@ final class UiImpl {
             if (installFails == 3) { installFails = 4; log.log("watchdog: GIVING UP after 3 failed installs"); }
             return;
         }
-        if (healInPlace()) { healthy = true; return; }
+        if (healInPlace(cur)) { healthy = true; return; }
         log.log("watchdog: section damaged -- reinstalling");
         try {
             install();
@@ -947,9 +1099,10 @@ final class UiImpl {
         }
     }
 
-    private boolean healInPlace() {
+    private boolean healInPlace(View cur) {
         try {
-            if (view == null || listContainer == null || titleRow == null || enabledRow == null || modeRow == null || etaRow == null) return false;
+            if (cur == null || cur != view || listContainer == null || titleRow == null || enabledRow == null || modeRow == null || etaRow == null) return false;
+            installCloneFactoryProxy(list, true);
             if (!rowsInList()) {
                 insertRowsIntoList();
             }
@@ -958,14 +1111,9 @@ final class UiImpl {
             if (dropContainer == null || dropContainer.getParent() != view) return false;
             if (!(modeButton instanceof DropDownButtonModel)
                     || ((DropDownButtonModel) modeButton).get_dropDownRef() != dropDown) return false;
-            fixListItem((ListItem) titleRow);
-            fixListItem((ListItem) enabledRow);
-            fixListItem((ListItem) modeRow);
-            fixListItem((ListItem) etaRow);
             for (WidgetModel it : items) fixListItem((ListItem) it);
             rearmClicks();
             reassertContent();
-            ensureListInserted();
             repaintAll();
             if (!damaged(view)) {
                 log.log("watchdog: healed in place (no rebuild)");
@@ -975,23 +1123,9 @@ final class UiImpl {
         } catch (Throwable t) { log.log("healInPlace: " + stack(t)); return false; }
     }
 
-    private void ensureListInserted() {
-        try {
-            prepareListRow(titleRow); prepareListRow(enabledRow);
-            prepareListRow(modeRow); prepareListRow(etaRow);
-            installTransferProxy();
-            if (!rowsInList()) {
-                insertRowsIntoList();
-                repaintAll();
-            }
-        } catch (Throwable t) { log.log("ensureListInserted: " + t); }
-    }
-
     private void ensurePositions() {
         try {
-            ensureListInserted();
-            applyTicks();
-            applyEta();
+            installCloneFactoryProxy(list, true);
             fixStockQuoteTitle();
             if (dropDown != null && dropDown.is_visible()) alignDropdown();
         } catch (Throwable ignored) { }
@@ -1042,8 +1176,6 @@ final class UiImpl {
         if (cur != view || titleRow == null || enabledRow == null || modeRow == null || etaRow == null || listContainer == null) return true;
         if (!rowsInList()) return true;
         if (dropContainer == null || dropContainer.getParent() != view) return true;
-        if (!((ListItem) titleRow).isAssigned() || !((ListItem) enabledRow).isAssigned()
-                || !((ListItem) modeRow).isAssigned() || !((ListItem) etaRow).isAssigned()) return true;
         if (listeners(find(enabledRow, w -> w instanceof AbstractButtonModel)) < 1) return true;
         if (!(modeButton instanceof DropDownButtonModel)
                 || ((DropDownButtonModel) modeButton).get_dropDownRef() != dropDown) return true;
@@ -1133,7 +1265,7 @@ final class UiImpl {
 
     private void repaintAll() {
         view.invalidate();
-        repaintTree(titleRow); repaintTree(modeRow); repaintTree(etaRow); repaintTree(dropContainer);
+        repaintTree(titleRow); repaintTree(enabledRow); repaintTree(modeRow); repaintTree(etaRow); repaintTree(dropContainer);
     }
 
     private void repaintTree(WidgetModel w) {
@@ -1280,6 +1412,13 @@ final class UiImpl {
         return m.get(donor);
     }
 
+    private WidgetModel cloneAsCpsRow(WidgetModel donor, String name) throws Exception {
+        IdentityHashMap<WidgetModel, WidgetModel> m = new IdentityHashMap<>();
+        allocCpsRoot(donor, m);
+        init(donor, m, Collections.newSetFromMap(new IdentityHashMap<WidgetModel, Boolean>()), name);
+        return m.get(donor);
+    }
+
     /** Two roots cloned in ONE map so live cross-references (button <-> dropdown,
      *  etc.) are rebound to the cloned counterparts. */
     private WidgetModel[] clonePair(WidgetModel a, String an, WidgetModel b, String bn) throws Exception {
@@ -1288,6 +1427,23 @@ final class UiImpl {
         Set<WidgetModel> done = Collections.newSetFromMap(new IdentityHashMap<WidgetModel, Boolean>());
         init(a, m, done, an); init(b, m, done, bn);
         return new WidgetModel[]{m.get(a), m.get(b)};
+    }
+
+    private WidgetModel[] clonePairAsCpsRow(WidgetModel a, String an, WidgetModel b, String bn) throws Exception {
+        IdentityHashMap<WidgetModel, WidgetModel> m = new IdentityHashMap<>();
+        allocCpsRoot(a, m); alloc(b, m);
+        Set<WidgetModel> done = Collections.newSetFromMap(new IdentityHashMap<WidgetModel, Boolean>());
+        init(a, m, done, an); init(b, m, done, bn);
+        return new WidgetModel[]{m.get(a), m.get(b)};
+    }
+
+    private void allocCpsRoot(WidgetModel s, Map<WidgetModel, WidgetModel> m) throws Exception {
+        if (s == null || m.containsKey(s)) return;
+        m.put(s, new CpsListItem());
+        if (s instanceof ContainerModel) {
+            WidgetModel[] k = ((ContainerModel) s).getChildren();
+            if (k != null) for (WidgetModel c : k) alloc(c, m);
+        }
     }
 
     private void alloc(WidgetModel s, Map<WidgetModel, WidgetModel> m) throws Exception {
@@ -1327,7 +1483,9 @@ final class UiImpl {
     }
 
     private WidgetParams params(WidgetModel s, Map<WidgetModel, WidgetModel> m) throws Exception {
-        String simple = s.getClass().getSimpleName();
+        Class<?> wc = s.getClass();
+        while (wc != null && !wc.getName().startsWith("de.vw.mib.widgets.")) wc = wc.getSuperclass();
+        String simple = wc != null ? wc.getSimpleName() : s.getClass().getSimpleName();
         Class<?> pt;
         try { pt = Class.forName("de.vw.mib.widgets.params." + simple + "Params"); }
         catch (ClassNotFoundException e) { pt = Class.forName("generated.de.vw.mib.widgets.params." + simple + "Params"); }
@@ -1354,7 +1512,7 @@ final class UiImpl {
         if (v instanceof WidgetModel) {
             WidgetModel r = m.get(v);
             if (r == null && v instanceof InactiveAreaModel) return v;
-            if (r == null) log.log("clone: dropped external ref " + ((WidgetModel) v).get_name());
+            if (r == null && !quietClone) log.log("clone: dropped external ref " + ((WidgetModel) v).get_name());
             return r;
         }
         if (v.getClass().isArray()) {
