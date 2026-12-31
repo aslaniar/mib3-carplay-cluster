@@ -7,13 +7,12 @@ Extend Apple CarPlay navigation onto the VW Digital Cockpit Pro instrument clust
 ## Features
 
 - **Cluster Apple Maps / CarPlay navigation** — advertises CarPlay's type-111 instrument cluster display, intercepts the H.264 stream, filters out the car's overlapping native nav-text bars, boosts the Maps cluster canvas via the PPID profile patch, and paces the MPEG-TS/RTP stream cleanly onto the cluster Ethernet bus.
-- **Automatic takeover & hand-back** — one resident supervisor (`pathb_daemon.sh`) takes the cluster when CarPlay starts streaming and hands it back to the car's native map on disconnect.
 - **Native "Carplay Settings" HMI menu** — appends a stock-styled **Carplay Settings** section to the bottom of **Vehicle → Settings → Instrument cluster** with:
   - **Cluster map:** master boolean toggle for the mod; when off the controls below are disabled and greyed out
   - **Guidance cards:** `Off` (map-only), `Left` (side-column turn card, left), `Center` (centred turn card), `Right` (side-column turn card, right)
   - **ETA card:** `On` / `Off` toggle
   - Settings apply live and **persist across reboots** in `/data/mib3carplay/state/`.
-- **USB Factory-Update Installer (no Bluetooth exploit, no SSH, no `p19`/`/vw` edits)** — installs entirely to `/data/mib3carplay/` (~330 KB) and triggers via ISC `dhcpd`'s `on commit` hook on `/data/lge/wlan/dhcpd.conf` (validated with `dhcpd -t` and locked with `chattr +i`). Zero edits to system partitions and zero `FailureAction=reboot-immediate` services touched.
+- **USB Factory-Update Installer 
 
 Tested on VW Arteon MIB3 (LG), train `MOI3_EU_VW_R8830L_MU0883` (`3G8919360AR`), and cross-checked on `MOI3_EU_VW_R9410L_MU1941` (`3G0919360TG`).
 
@@ -22,7 +21,6 @@ Tested on VW Arteon MIB3 (LG), train `MOI3_EU_VW_R8830L_MU0883` (`3G8919360AR`),
 ## Customer Installation (USB stick)
 
 ### Requirements
-- VW LG MIB3 head unit with Digital Cockpit Pro (Ethernet cluster feed) and **Wireless CarPlay / Wi-Fi hotspot enabled**.
 - A **single-partition MBR + FAT32** USB stick.
 - A built release package from `installer/build_usb.sh` (contains `Data/`, `Meta/`, `fix_hw_partnumber.sh`, and `mib3carplay/`).
 

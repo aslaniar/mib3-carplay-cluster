@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
- * test_shim_unit.c -- host-side unit tests for the modular CarPlay cluster shim.
+ * test_unit.c -- host-side unit tests for the modular CarPlay cluster shim.
  *
  * Compiles and links the ACTUAL shipping modular C sources under
  * -DSHIM_HOST_TEST:
- *   shim_log.c, shim_config.c, shim_cf.c, shim_advert.c, shim_commands.c,
- *   shim_delivery.c, shim_crypto.c, shim_events.c
+ *   log.c, config.c, cf.c, advert.c, commands.c,
+ *   delivery.c, crypto.c, events.c
  *
- * Driven by tests/run_shim_unit.sh (which also extracts real R8830L and R9410L
+ * Driven by tests/run_unit.sh (which also extracts real R8830L and R9410L
  * libAirPlay.so function slices and passes them on argv).
  * ==========================================================================*/
 #include <pthread.h>
@@ -20,17 +20,17 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#include "../src/shim/shim_advert.h"
-#include "../src/shim/shim_cf.h"
-#include "../src/shim/shim_commands.h"
-#include "../src/shim/shim_config.h"
-#include "../src/shim/shim_control.h"
-#include "../src/shim/shim_crypto.h"
-#include "../src/shim/shim_delivery.h"
-#include "../src/shim/shim_events.h"
-#include "../src/shim/shim_log.h"
+#include "../src/shim/advert.h"
+#include "../src/shim/cf.h"
+#include "../src/shim/commands.h"
+#include "../src/shim/config.h"
+#include "../src/shim/control.h"
+#include "../src/shim/crypto.h"
+#include "../src/shim/delivery.h"
+#include "../src/shim/events.h"
+#include "../src/shim/log.h"
 
-/* Satisfy shim_cf.c / shim_control.c / shim_events.c external hooks in host test. */
+/* Satisfy cf.c / control.c / events.c external hooks in host test. */
 void mib3_ppid_ensure(
     void (*logMessage)(const char *),
     int (*protectMemory)(void *, unsigned long, int),

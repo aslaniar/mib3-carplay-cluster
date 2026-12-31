@@ -28,9 +28,9 @@ else
 fi
 echo "linking against: $LIBC  $LIBDL"
 
-SRCS="shim_log.c shim_config.c shim_cf.c shim_advert.c shim_commands.c \
-      shim_control.c shim_delivery.c shim_crypto.c shim_receiver.c \
-      shim_events.c shim_navtext_glue.c mib3navtext.c mib3ppid.c"
+SRCS="log.c config.c cf.c advert.c commands.c \
+      control.c delivery.c crypto.c receiver.c \
+      events.c navtext_glue.c mib3navtext.c mib3ppid.c"
 
 $CC --target=aarch64-linux-gnu -O2 -fPIC -fvisibility=default -nostdlib \
     -fno-builtin-calloc -Wall -Wextra -Wno-unused-parameter \

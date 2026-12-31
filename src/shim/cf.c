@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
- * shim_cf.c -- dlsym table, CoreFoundation Lite wrappers, detached thread
+ * cf.c -- dlsym table, CoreFoundation Lite wrappers, detached thread
  *              helper, and PPID arming glue.
  * ==========================================================================*/
-#include "shim_cf.h"
-#include "shim_config.h"
-#include "shim_log.h"
+#include "cf.h"
+#include "config.h"
+#include "log.h"
 
 createThreadFunction          create_thread;
 detachThreadFunction          detach_thread;

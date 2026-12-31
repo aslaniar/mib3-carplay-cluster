@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
- * shim_events.h -- dynamic-size session delegate hook (Seam 4:
+ * events.h -- dynamic-size session delegate hook (Seam 4:
  *                  AirPlayReceiverSessionSetDelegate), safe writable-maps scan
  *                  for handleSessionFailed, detached ask_socket_thread, and
  *                  command-session invalidation on finalize/fail.
@@ -8,7 +8,7 @@
 #ifndef MIB3_SHIM_EVENTS_H
 #define MIB3_SHIM_EVENTS_H
 
-#include "shim_platform.h"
+#include "platform.h"
 
 #define DELEGATE_TABLE_MAX_ENTRIES  32
 #define DELEGATE_TABLE_DEFAULT_BYTES 96UL

@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
- * shim_commands.h -- CarPlay command sender, zero-I/O ack ring, and session
+ * commands.h -- CarPlay command sender, zero-I/O ack ring, and session
  *                    lifecycle guard (prevents sending into finalized sessions).
  * ==========================================================================*/
 #ifndef MIB3_SHIM_COMMANDS_H
 #define MIB3_SHIM_COMMANDS_H
 
-#include "shim_platform.h"
+#include "platform.h"
 
 #define COMMAND_ANSWER_SLOT_COUNT 8
 

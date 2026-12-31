@@ -1,14 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
- * shim_commands.c -- command sender, zero-I/O completion handler + lock-free
+ * commands.c -- command sender, zero-I/O completion handler + lock-free
  *                    ack log ring, throttled keyframe logging, and fixed
  *                    setNightMode (no longer dereferences session as CFDict).
  * ==========================================================================*/
-#include "shim_commands.h"
-#include "shim_advert.h"
-#include "shim_cf.h"
-#include "shim_config.h"
-#include "shim_log.h"
+#include "commands.h"
+#include "advert.h"
+#include "cf.h"
+#include "config.h"
+#include "log.h"
 
 typedef struct {
     volatile unsigned generation;

@@ -41,7 +41,7 @@
 /* The shim's config store, the same source the aarch64 shim compiles.  Included
  * so the cfg -> gate path (the 2026-12-28 field fix) is driven for real. */
 #define SHIM_HOST_TEST 1
-#include "../src/shim/shim_config.c"
+#include "../src/shim/config.c"
 
 /* The gate's function-pointer types are deliberately ABI-shaped (void *), so
  * the host's typed libc entry points are wrapped rather than cast.  A cast
@@ -52,7 +52,7 @@ static long host_send(int fd, const void *b, unsigned long n, int f)
 { return send(fd, b, (size_t)n, f); }
 static int host_close(int fd){ return close(fd); }
 
-/* The same two-line source shim_navtext_glue.c installs: reload the cfg file if
+/* The same two-line source navtext_glue.c installs: reload the cfg file if
  * it changed, then read through the store (which falls back to getenv()). */
 static int host_cfg_knob(const char *key, char *out, unsigned long cap)
 {

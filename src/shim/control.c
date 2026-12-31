@@ -1,15 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
- * shim_control.c -- ARM64 acquire/release SPSC work queues, detached control
+ * control.c -- ARM64 acquire/release SPSC work queues, detached control
  *                   socket listener with POLLHUP/POLLERR cleanup, and live
  *                   drain_queues (zero setenv()).
  * ==========================================================================*/
-#include "shim_control.h"
-#include "shim_advert.h"
-#include "shim_cf.h"
-#include "shim_commands.h"
-#include "shim_config.h"
-#include "shim_log.h"
+#include "control.h"
+#include "advert.h"
+#include "cf.h"
+#include "commands.h"
+#include "config.h"
+#include "log.h"
 
 typedef struct {
     int entries[QUEUE_CAPACITY];

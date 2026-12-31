@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # =============================================================================
-# run_shim_unit.sh -- host-side unit test suite for the modular CarPlay shim.
+# run_unit.sh -- host-side unit test suite for the modular CarPlay shim.
 #
 # Verifies:
 #   1. Dynamic aarch64 offset & delegate-size probes against BOTH real firmware
@@ -15,7 +15,7 @@
 #      + session invalidation & setNightMode safety.
 #   6. aarch64 cross-build & ABI / seam / hook / inline-icache / zero-setenv gate.
 #
-# Usage: bash tests/run_shim_unit.sh
+# Usage: bash tests/run_unit.sh
 # =============================================================================
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -31,17 +31,17 @@ ok(){ echo "SHIMUNIT $1 exp=$2 got=$2 PASS"; P=$((P+1)); }
 no(){ echo "SHIMUNIT $1 exp=$2 got=$3 FAIL"; F=$((F+1)); }
 
 echo "############ 1. Strict host build of shipping modular shim sources ############"
-HOSTBIN="$OUT/test_shim_unit"
-HOST_SRCS="$HERE/test_shim_unit.c \
-  $SHIM/shim_log.c \
-  $SHIM/shim_config.c \
-  $SHIM/shim_cf.c \
-  $SHIM/shim_advert.c \
-  $SHIM/shim_commands.c \
-  $SHIM/shim_control.c \
-  $SHIM/shim_delivery.c \
-  $SHIM/shim_crypto.c \
-  $SHIM/shim_events.c"
+HOSTBIN="$OUT/test_unit"
+HOST_SRCS="$HERE/test_unit.c \
+  $SHIM/log.c \
+  $SHIM/config.c \
+  $SHIM/cf.c \
+  $SHIM/advert.c \
+  $SHIM/commands.c \
+  $SHIM/control.c \
+  $SHIM/delivery.c \
+  $SHIM/crypto.c \
+  $SHIM/events.c"
 
 if $CC -O2 -g -DSHIM_HOST_TEST -Wall -Wextra -Werror -Wno-unused-parameter \
       -pthread -o "$HOSTBIN" $HOST_SRCS 2>"$OUT/host_build.log"; then

@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
- * shim_log.c -- unbuffered logging with tmpfs size cap + rotation, and
+ * log.c -- unbuffered logging with tmpfs size cap + rotation, and
  *               monotonic milliseconds clock.
  * ==========================================================================*/
-#include "shim_log.h"
+#include "log.h"
 
 void text_buffer_append_character(textBuffer *buffer, char character)
 {

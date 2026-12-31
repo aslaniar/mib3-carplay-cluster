@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
- * shim_config.h -- thread-safe in-process /dev/shm/mib3shim.cfg store.
+ * config.h -- thread-safe in-process /dev/shm/mib3shim.cfg store.
  *
  * Never calls setenv(): mutating glibc's global environ in a multi-threaded
  * vendor process (carplay, FailureAction=reboot-immediate) is a UAF crash
@@ -10,7 +10,7 @@
 #ifndef MIB3_SHIM_CONFIG_H
 #define MIB3_SHIM_CONFIG_H
 
-#include "shim_platform.h"
+#include "platform.h"
 
 #define SHIM_CONFIG_DEFAULT_PATH "/dev/shm/mib3shim.cfg"
 #define SHIM_CONFIG_MAX_ENTRIES  64

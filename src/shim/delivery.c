@@ -1,14 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
- * shim_delivery.c -- Unix-socket AU forwarder (mib3cluster.sock).
+ * delivery.c -- Unix-socket AU forwarder (mib3cluster.sock).
  *
  * BUG #5 FIX: if write_all_bytes() writes any partial bytes of the 16-byte
  * frame header (written > 0) before failing/hitting EAGAIN, close the socket
  * immediately so orphaned header bytes can never desynchronize the Unix stream.
  * ==========================================================================*/
-#include "shim_delivery.h"
-#include "shim_config.h"
-#include "shim_log.h"
+#include "delivery.h"
+#include "config.h"
+#include "log.h"
 
 static volatile int delivery_lock = 0;
 static int delivery_mode = -1;

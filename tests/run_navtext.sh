@@ -155,8 +155,8 @@ chk N12a_kit_sets_knob "$( { grep -q 'mib3_write_shim_cfg' "$KIT/pathb_daemon.sh
 # the boot scripts write the knob to /dev/shm/mib3shim.cfg; the gate must read
 # it from the config store (the 2026-12-28 field regression: cfg-only knob was
 # invisible to the env-only gate).  N3-N7's cfg-knob checks cover the gate side.
-chk N12g_gate_reads_cfg "$( { grep -q 'mib3_navtext_set_knob_lookup' "$SHIMDIR/shim_navtext_glue.c" \
-                           && grep -q 'shim_config_get' "$SHIMDIR/shim_navtext_glue.c" \
+chk N12g_gate_reads_cfg "$( { grep -q 'mib3_navtext_set_knob_lookup' "$SHIMDIR/navtext_glue.c" \
+                           && grep -q 'shim_config_get' "$SHIMDIR/navtext_glue.c" \
                            && $READELF --dyn-syms "$BIN/mib3shim.so" | grep -q 'mib3_navtext_set_knob_lookup'; } && echo 1 || echo 0)" \
     "the glue wires the shim config store into the nav-text gate"
 chk N12b_safe_area "$( ( . "$KIT/mib3_env.sh"; [ "$(mib3_mode_vi off)" = "2" ] && echo 1 || echo 0 ) )" \

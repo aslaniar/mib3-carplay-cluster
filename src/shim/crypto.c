@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
- * shim_crypto.c -- dynamic session offset discovery, PairingSessionDeriveKey,
+ * crypto.c -- dynamic session offset discovery, PairingSessionDeriveKey,
  *                  avcC extraction, and single-pass AVCC->Annex-B + IDR detect.
  * ==========================================================================*/
-#include "shim_crypto.h"
-#include "shim_cf.h"
-#include "shim_log.h"
+#include "crypto.h"
+#include "cf.h"
+#include "log.h"
 
 static unsigned long decode_add_imm12(word32 insn)
 {

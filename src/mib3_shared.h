@@ -65,7 +65,7 @@ extern int  mib3_navtext_close(int);
 extern int  mib3_navtext_mode(void);
 
 /* Optional knob source: the shim installs shim_config_get() here (see
- * shim_navtext_glue.c) so MIB3_SHIM_NAVTEXT / _DROP / _PATH are read from
+ * navtext_glue.c) so MIB3_SHIM_NAVTEXT / _DROP / _PATH are read from
  * /dev/shm/mib3shim.cfg, which is what every boot script writes since the
  * 2026-12-28 rewrite. shim_config_get() still falls back to the read-only
  * process environment. A null lookup leaves getenv() as the only source

@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
- * shim_advert.h -- cluster geometry, view-area classifier & clamping,
+ * advert.h -- cluster geometry, view-area classifier & clamping,
  *                  Seam 1 (AirPlayInfoArrayAddScreenDisplay), and
  *                  Seam 3 (AirPlayCopyServerInfo).
  * ==========================================================================*/
 #ifndef MIB3_SHIM_ADVERT_H
 #define MIB3_SHIM_ADVERT_H
 
-#include "shim_platform.h"
+#include "platform.h"
 
 #define MILLIMETRES_PER_SCALE_UNIT 153
 #define WIDE_CLASS_WIDTH           660

@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
- * shim_config.c -- thread-safe in-process config store (zero setenv() calls).
+ * config.c -- thread-safe in-process config store (zero setenv() calls).
  * ==========================================================================*/
-#include "shim_config.h"
+#include "config.h"
 
 typedef struct {
     int  inUse;

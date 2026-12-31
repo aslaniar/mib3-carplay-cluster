@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
- * shim_log.h -- stack-buffered formatting, size-capped unbuffered logging,
+ * log.h -- stack-buffered formatting, size-capped unbuffered logging,
  *               and monotonic milliseconds clock.
  * ==========================================================================*/
 #ifndef MIB3_SHIM_LOG_H
 #define MIB3_SHIM_LOG_H
 
-#include "shim_platform.h"
+#include "platform.h"
 
 #define SHIM_LOG_DEFAULT_PATH "/tmp/mib3shim.log"
 #define SHIM_LOG_BACKUP_PATH  "/tmp/mib3shim.log.1"

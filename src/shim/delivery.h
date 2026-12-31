@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
- * shim_delivery.h -- Unix-socket AU forwarder (mib3cluster.sock) with
+ * delivery.h -- Unix-socket AU forwarder (mib3cluster.sock) with
  *                    partial-header close recovery and thread-safe state.
  * ==========================================================================*/
 #ifndef MIB3_SHIM_DELIVERY_H
 #define MIB3_SHIM_DELIVERY_H
 
-#include "shim_platform.h"
+#include "platform.h"
 
 #define DELIVERY_SEND_BUFFER   (4u << 20)
 #define DELIVERY_MODE_DISABLED 0

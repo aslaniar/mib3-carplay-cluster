@@ -1,15 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
- * shim_advert.c -- cluster geometry, view-area classifier & builder,
+ * advert.c -- cluster geometry, view-area classifier & builder,
  *                  Seam 1 (AirPlayInfoArrayAddScreenDisplay),
  *                  Seam 3 (AirPlayCopyServerInfo), and
  *                  Seam 5 (AirPlayReceiverSessionSetNightMode).
  * ==========================================================================*/
-#include "shim_advert.h"
-#include "shim_cf.h"
-#include "shim_commands.h"
-#include "shim_config.h"
-#include "shim_log.h"
+#include "advert.h"
+#include "cf.h"
+#include "commands.h"
+#include "config.h"
+#include "log.h"
 
 static volatile int advert_state_lock = 0;
 static char cluster_display_identifier[64];

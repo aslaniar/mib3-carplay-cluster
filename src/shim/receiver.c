@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
- * shim_receiver.c -- data listener, detached per-session receiver_thread,
+ * receiver.c -- data listener, detached per-session receiver_thread,
  *                    idle keepalive forwarder, and Seam 2
  *                    (AirPlayReceiverSessionSetup).
  *
@@ -14,15 +14,15 @@
  *   - bodyBuffer growth drops the pointless memcpy of previous frame garbage
  *   - MIB3_SHIM_PORT supports a comma-separated port chain (default 5000,6031,0)
  * ==========================================================================*/
-#include "shim_receiver.h"
-#include "shim_advert.h"
-#include "shim_cf.h"
-#include "shim_commands.h"
-#include "shim_config.h"
-#include "shim_control.h"
-#include "shim_crypto.h"
-#include "shim_delivery.h"
-#include "shim_log.h"
+#include "receiver.h"
+#include "advert.h"
+#include "cf.h"
+#include "commands.h"
+#include "config.h"
+#include "control.h"
+#include "crypto.h"
+#include "delivery.h"
+#include "log.h"
 
 typedef struct {
     int            listenerDescriptor;

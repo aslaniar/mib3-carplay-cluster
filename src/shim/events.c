@@ -1,15 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
- * shim_events.c -- Seam 4 (AirPlayReceiverSessionSetDelegate) with dynamic
+ * events.c -- Seam 4 (AirPlayReceiverSessionSetDelegate) with dynamic
  *                  delegate-table byte-count discovery, session-edge datagrams
  *                  for pathb_daemon, and BUG #3 fix (invalidates
  *                  current_command_session on finalize/fail).
  * ==========================================================================*/
-#include "shim_events.h"
-#include "shim_cf.h"
-#include "shim_commands.h"
-#include "shim_log.h"
-#include "shim_receiver.h"
+#include "events.h"
+#include "cf.h"
+#include "commands.h"
+#include "log.h"
+#include "receiver.h"
 
 #define EVENT_SOCKET_PATH "/dev/shm/pathb_event.sock"
 #define ASK_SOCKET_PATH   "/dev/shm/pathb_ask.sock"

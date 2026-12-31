@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
- * shim_cf.h -- dlsym table, detached thread launcher, CoreFoundation Lite
+ * cf.h -- dlsym table, detached thread launcher, CoreFoundation Lite
  *              wrappers, cached key strings, and PPID arming glue.
  * ==========================================================================*/
 #ifndef MIB3_SHIM_CF_H
 #define MIB3_SHIM_CF_H
 
-#include "shim_platform.h"
+#include "platform.h"
 
 #define STRING_ENCODING_UTF8 0x08000100u
 
@@ -88,7 +88,7 @@ typedef struct {
     coreFoundationString showsInstruments;
 } cachedKeyStrings;
 
-/* ---- extern borrowed symbol table (defined once in shim_cf.c) ------------ */
+/* ---- extern borrowed symbol table (defined once in cf.c) ------------ */
 extern createThreadFunction          create_thread;
 extern detachThreadFunction          detach_thread;
 extern createStringFunction          create_string_from_characters;

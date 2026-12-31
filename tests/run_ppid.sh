@@ -149,7 +149,7 @@ chk P9g_seam_arming "$(grep -rq 'resolve_all_symbols();' "$SHIMDIR"/shim_*.c && 
 
 echo
 echo "############ P10: the control inbox matches a PREFIX ############"
-chk P10_prefix_dispatch "$(grep -q 'token_equals(text + 1, 3, "pid")' "$SHIMDIR/shim_control.c" && echo 1 || echo 0)" \
+chk P10_prefix_dispatch "$(grep -q 'token_equals(text + 1, 3, "pid")' "$SHIMDIR/control.c" && echo 1 || echo 0)" \
     "'ppid off' (8 chars) dispatches -- a whole-line match would drop it"
 
 echo

@@ -145,7 +145,7 @@ static nt_send_fn    g_real_send;
 static nt_close_fn   g_real_close;
 static volatile int  g_ready;
 
-/* Knob source.  The shim's glue (shim_navtext_glue.c) installs shim_config_get()
+/* Knob source.  The shim's glue (navtext_glue.c) installs shim_config_get()
  * here so the gate reads MIB3_SHIM_NAVTEXT / _DROP / _PATH from the in-process
  * config store, which is populated from /dev/shm/mib3shim.cfg -- the file every
  * boot script writes since the 2026-12-28 rewrite replaced target_env.py.  With

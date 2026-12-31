@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
- * shim_navtext_glue.c -- thin glue between carplay's three patched libc GOT
+ * navtext_glue.c -- thin glue between carplay's three patched libc GOT
  *                        slots (mib3_nt_connect/send/close) and the frozen
  *                        navigation-text gate in mib3navtext.c.
  * ==========================================================================*/
-#include "shim_config.h"
-#include "shim_log.h"
-#include "shim_platform.h"
+#include "config.h"
+#include "log.h"
+#include "platform.h"
 
 typedef void *(*versionedLookupFunction)(void *, const char *, const char *);
 

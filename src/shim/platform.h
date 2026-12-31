@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
- * shim_platform.h
+ * platform.h
  *
  * Single portability boundary for the modular shim.
  *

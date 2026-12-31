@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
- * shim_control.h -- ARM64 acquire/release SPSC control queues, detached
+ * control.h -- ARM64 acquire/release SPSC control queues, detached
  *                   control_socket_thread (mib3zoom.sock), and drain_queues.
  * ==========================================================================*/
 #ifndef MIB3_SHIM_CONTROL_H
 #define MIB3_SHIM_CONTROL_H
 
-#include "shim_platform.h"
+#include "platform.h"
 
 #define QUEUE_CAPACITY             16
 #define VIEW_AREA_REQUEST_NEXT     (-2)

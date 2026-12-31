@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
- * shim_crypto.h -- dynamic AirPlayReceiverSessionSetup offset prober,
+ * crypto.h -- dynamic AirPlayReceiverSessionSetup offset prober,
  *                  symbol-based PairingSessionDeriveKey (zero raw offsets),
  *                  stream decryption, avcC SPS/PPS extraction, and single-pass
  *                  AVCC -> Annex-B conversion + IDR detection.
@@ -8,7 +8,7 @@
 #ifndef MIB3_SHIM_CRYPTO_H
 #define MIB3_SHIM_CRYPTO_H
 
-#include "shim_platform.h"
+#include "platform.h"
 
 #define CIPHER_NONE        0
 #define CIPHER_AES_COUNTER 1
