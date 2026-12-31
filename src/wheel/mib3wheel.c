@@ -2,38 +2,6 @@
 /* ============================================================================
  * mib3wheel.c -- STEERING-WHEEL up/down -> CarPlay cluster zoom.
  *
- *   *** runs ON THE UNIT (aarch64, -nostdlib); benchable natively on host ***
- *
- * ARCHITECTURE (2026-12 rewrite)
- * ------------------------------
- *   1. Real VIWI/RSI WebSocket client (Tap A + WS Tap B):
- *      VW's shipped libtsd.rsi.server.so explicitly rejects URL-path
- *      autosubscribe ("Autosubscribe mechanism is not supported.") and
- *      requires JSON subscribe frames:
- *          {"type":"subscribe","event":"/maprenderer/discreteInputs"}
- *          {"type":"subscribe","event":"/maprenderer/discreteInputs/<kombi>"}
- *          {"type":"subscribe","event":"/maprenderer/renderers/<kombi>"}
- *      When subscribed, navsd's POST {relativeSteps} arrives in <5 ms with
- *      exact integer detent counts (+1/-1/+2...) and zero animation aliasing.
- *
- *   2. Persistent HTTP/1.1 keep-alive Tap B fallback + predictive octave tracker:
- *      Auto-suppressed while Tap A push is live so the same click can never
- *      double-fire. When Tap B is active, reuses one persistent localhost TCP
- *      connection with Content-Length parsing (<1 ms/poll, zero TIME_WAIT
- *      churn), filters strictly to the target cluster renderer (default
- *      "kombi", using a depth-aware JSON scanner so nested "carsor":"carsor1"
- *      and "mainunit" are never misread), and predicts the car's 2x octave
- *      target so 1 animated detent fires immediately on the first 15% tick
- *      and NEVER fires 3x mid-animation.
- *
- *   3. Jitter-free pacer + crash-proof inbox emitter:
- *      First click emits at 0 ms; subsequent rapid clicks pace evenly 1-by-1
- *      at --min-gap-ms (default 25 ms) with dynamic poll() timeout (0 ms loop
- *      jitter); direction reversal cancels any pending opposite tail.
- *      Inbox writes use send(..., MSG_NOSIGNAL) (never killed by SIGPIPE) and
- *      auto-close after 2 s of wheel idle so a shim hot-swap never strands
- *      the watcher on an unlinked AF_UNIX socket inode.
- *
  * USAGE:
  *   mib3wheel [--probe|--probe-all] [--host H] [--port N] [--socket PATH]
  *             [--renderer NAME] [--dump] [--invert] [--min-gap-ms N]
