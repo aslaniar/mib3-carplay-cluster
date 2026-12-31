@@ -127,11 +127,15 @@ static unsigned long make_record(unsigned char *b, unsigned evt, unsigned tech,
 
 static int g_warn_no_records;
 static int g_path_lines;
+static int g_drop_lines;
+static int g_drop_tech_lines;
 
 static void log_sink(const char *m)
 {
   if (strstr(m, "NO records")) g_warn_no_records++;
   if (strstr(m, "unix connect path=")) g_path_lines++;
+  if (strstr(m, "DROP(tech) evt=")) g_drop_tech_lines++;
+  else if (strstr(m, "DROP evt=")) g_drop_lines++;
   if (getenv("NAVTEXT_VERBOSE")) printf("      [gate] %s\n", m);
 }
 
@@ -223,11 +227,14 @@ int main(int argc, char **argv)
   setenv("MIB3_SHIM_NAVTEXT", "filter", 1);
   /* A 3-digit id must not be silently truncated into a droppable one (356 &
    * 0xff == 100), which would make the knob do something other than what the
-   * banner says. */
+   * banner says.  Disable the technology fallback here so only the id list is
+   * under test. */
   setenv("MIB3_SHIM_NAVTEXT_DROP", "356", 1);
+  setenv("MIB3_SHIM_NAVTEXT_TECH", "0", 1);
   n = make_record(pkt, 100, 1, 24);
   ok(mib3_navtext_send(cfd, pkt, (unsigned long)n, 0) == n && read_record(conn, got, sizeof(got)) == n,
      "DROP=356 is ignored (no silent truncation to event 100)");
+  unsetenv("MIB3_SHIM_NAVTEXT_TECH");
   unsetenv("MIB3_SHIM_NAVTEXT_DROP");            /* default 100,101,102 */
   {
     unsigned evt;
@@ -242,6 +249,7 @@ int main(int argc, char **argv)
   }
 
   /* 3) filter is per-event: anything not listed passes ------------------- */
+  setenv("MIB3_SHIM_NAVTEXT_TECH", "0", 1);
   {
     unsigned evt;
     for (evt = 98; evt <= 104; evt++) {
@@ -261,6 +269,7 @@ int main(int argc, char **argv)
   n = make_record(pkt, 101, 1, 24);
   ok(mib3_navtext_send(cfd, pkt, (unsigned long)n, 0) == n && read_record(conn, got, sizeof(got)) == n,
      "DROP=100: event 101 still passes (the drop set is honoured exactly)");
+  unsetenv("MIB3_SHIM_NAVTEXT_TECH");
   unsetenv("MIB3_SHIM_NAVTEXT_DROP");
 
   /* 5) all: nothing gets through ------------------------------------------ */
@@ -304,12 +313,35 @@ int main(int argc, char **argv)
 
   /* 7) fail-open: malformed / unknown shapes ---------------------------- */
   setenv("MIB3_SHIM_NAVTEXT", "filter", 1);
+  unsetenv("MIB3_SHIM_NAVTEXT_TECH");               /* default: tech fallback on */
   n = make_record(pkt, 100, 9, 24);                 /* impossible technology */
   ok(mib3_navtext_send(cfd, pkt, (unsigned long)n, 0) == n && read_record(conn, got, sizeof(got)) == n,
      "fail-open: evt 100 with a bogus technology is forwarded");
-  n = make_record(pkt, 4000, 1, 24);                /* unknown event id */
+  /* 7a) technology fallback: a valid CarPlay record with an unknown id is
+   * dropped in filter mode; the drop is logged distinctly as DROP(tech). */
+  n = make_record(pkt, 150, 1, 24);
+  ok(mib3_navtext_send(cfd, pkt, (unsigned long)n, 0) == n && read_record(conn, got, sizeof(got)) < 0,
+     "tech fallback: unknown CarPlay id (evt=150, tech=1) is dropped in filter mode");
+  ok(g_drop_tech_lines >= 1, "the technology drop is logged as DROP(tech) evt=");
+  ok(g_drop_lines >= 1, "the listed-id drops are still logged as DROP evt=");
+  n = make_record(pkt, 150, 0, 24);                 /* unknown id, other tech */
   ok(mib3_navtext_send(cfd, pkt, (unsigned long)n, 0) == n && read_record(conn, got, sizeof(got)) == n,
-     "fail-open: an unknown event id is forwarded");
+     "tech fallback: unknown event id with tech=0 is forwarded");
+  n = make_record(pkt, 4096, 1, 24);                /* evt > 4095: malformed */
+  ok(mib3_navtext_send(cfd, pkt, (unsigned long)n, 0) == n && read_record(conn, got, sizeof(got)) == n,
+     "fail-open: an evt>4095 buffer is forwarded even with tech=1");
+  /* 7b) MIB3_SHIM_NAVTEXT_TECH=0 restores the old exact-id filter live */
+  setenv("MIB3_SHIM_NAVTEXT_TECH", "0", 1);
+  n = make_record(pkt, 150, 1, 24);
+  ok(mib3_navtext_send(cfd, pkt, (unsigned long)n, 0) == n && read_record(conn, got, sizeof(got)) == n,
+     "MIB3_SHIM_NAVTEXT_TECH=0: unknown CarPlay id is forwarded (old filter)");
+  n = make_record(pkt, 100, 1, 24);
+  ok(mib3_navtext_send(cfd, pkt, (unsigned long)n, 0) == n && read_record(conn, got, sizeof(got)) < 0,
+     "MIB3_SHIM_NAVTEXT_TECH=0: listed id 100 is still dropped");
+  unsetenv("MIB3_SHIM_NAVTEXT_TECH");
+  n = make_record(pkt, 4000, 0, 24);                /* unknown event id, tech 0 */
+  ok(mib3_navtext_send(cfd, pkt, (unsigned long)n, 0) == n && read_record(conn, got, sizeof(got)) == n,
+     "fail-open: an unknown event id (tech=0) is forwarded");
   n = make_record(pkt, 100, 1, 24);
   ok(mib3_navtext_send(cfd, pkt, 6, 0) == 6 && read_record(conn, got, sizeof(got)) == 6,
      "fail-open: a 6-byte buffer (not a record) is forwarded");
@@ -376,6 +408,21 @@ int main(int argc, char **argv)
         ok(r == n, "fd reuse: the unrelated socket's traffic is NOT swallowed"); }
       close(sv[0]); close(sv[1]);
     } else { ok(0, "socketpair for the fd-reuse test"); } }
+
+  /* 9b) suffix path match: any directory's Simple_Socket basename matches,
+   *     but a longer basename does not. */
+  { struct sockaddr_un a;
+    memset(&a, 0, sizeof(a));
+    a.sun_family = AF_UNIX;
+    snprintf(a.sun_path, sizeof(a.sun_path), "/other/dir/Simple_Socket");
+    ok(nt_is_target(&a, sizeof(a)) == 1, "suffix path: /other/dir/Simple_Socket matches");
+    snprintf(a.sun_path, sizeof(a.sun_path), "/tmp/Simple_Socket");
+    ok(nt_is_target(&a, sizeof(a)) == 1, "suffix path: /tmp/Simple_Socket matches");
+    snprintf(a.sun_path, sizeof(a.sun_path), "/tmp/Simple_SocketX");
+    ok(nt_is_target(&a, sizeof(a)) == 0, "suffix path: /tmp/Simple_SocketX does not match");
+    snprintf(a.sun_path, sizeof(a.sun_path), "/tmp/NotSimple_Socket");
+    ok(nt_is_target(&a, sizeof(a)) == 0, "suffix path: /tmp/NotSimple_Socket does not match");
+  }
 
   /* 10) connect() semantics are untouched ------------------------------- */
   { struct sockaddr_un a; int fd2 = socket(AF_UNIX, SOCK_STREAM, 0);

@@ -18,9 +18,25 @@ LOG="$STICK/wheel.log"
 PIDFILE="/dev/shm/wheel.pid"
 SOCK="${MIB3_SHIM_ZOOM_SOCK:-/dev/shm/mib3zoom.sock}"
 SHIMLOG="${MIB3_SHIM_LOG:-/tmp/mib3shim.log}"
-PORT="${MIB3_MR_PORT:-49500}"
+PORT="${MIB3_MR_PORT:-${MIB3_DLV_MRP:-}}"
+
+for _lib in "${MIB3_ENV_SH:-}" "$KIT/mib3_env.sh" "$(dirname "$0")/mib3_env.sh" /tmp/kit/mib3_env.sh; do
+  [ -n "$_lib" ] && [ -f "$_lib" ] && { . "$_lib"; break; }
+done
+MIB3_ENV_LOG=$LOG
 
 say(){ echo "[wheel] $*"; }
+say_log(){ say "$*"; printf '[wheel] %s\n' "$*" >>"$LOG" 2>/dev/null || true; }
+
+ensure_port(){
+  [ -n "${PORT:-}" ] && return 0
+  PORT=$(mib3_mrp_port 2>/dev/null) || PORT=""
+  if [ -z "$PORT" ]; then
+    say_log "[!] maprenderer RSI endpoint not found (set MIB3_MR_PORT to override) -- refusing"
+    return 1
+  fi
+  return 0
+}
 
 wheel_alive(){
   [ -r "$PIDFILE" ] || return 1
@@ -56,12 +72,14 @@ labels(){
 
 probe(){
   [ -x "$WHEEL" ] || { say "missing $WHEEL -- run push_kit.sh"; exit 1; }
+  ensure_port || exit 1
   say "=== probe (read-only) ==="
   "$WHEEL" --probe --probe-all --port "$PORT" 2>&1
 }
 
 start(){
   [ -x "$WHEEL" ] || { say "missing $WHEEL -- run push_kit.sh"; exit 1; }
+  ensure_port || exit 1
   if _p=$(wheel_alive); then
     say "already running (pid $_p)"; return 0
   fi

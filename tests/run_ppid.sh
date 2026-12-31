@@ -134,10 +134,12 @@ echo "############ P9: the kit carries the knob and this pin ############"
 TARGET=$(sed -n 's/^#define MIB3_PPID_TARGET_DEFAULT "\(.*\)"$/\1/p' "$REPO/src/mib3_shared.h" | head -n1)
 chk P9a_target_define "$([ -n "$TARGET" ] && [ "${#TARGET}" = "16" ] && echo 1 || echo 0)" \
     "MIB3_PPID_TARGET_DEFAULT is one 16-hex define in mib3_shared.h"
-chk P9b_up_sh_knob "$(grep -q 'MIB3_SHIM_PPID=on' "$REPO/up.sh" && echo 1 || echo 0)" \
-    "up.sh knobs() set MIB3_SHIM_PPID=on (the VALUE lives only in the define)"
-chk P9c_daemon_knob "$(grep -q 'MIB3_SHIM_PPID=on' "$KIT/pathb_daemon.sh" && echo 1 || echo 0)" \
-    "pathb_daemon.sh knobs_once sets MIB3_SHIM_PPID=on (the two lists stay in step)"
+chk P9b_up_sh_knob "$( { grep -q 'MIB3_SHIM_PPID=on' "$KIT/mib3_env.sh" \
+                         && grep -q 'mib3_write_shim_cfg' "$REPO/up.sh"; } && echo 1 || echo 0)" \
+    "up.sh knobs() set MIB3_SHIM_PPID=on via the shared writer"
+chk P9c_daemon_knob "$( { grep -q 'MIB3_SHIM_PPID=on' "$KIT/mib3_env.sh" \
+                         && grep -q 'mib3_write_shim_cfg' "$KIT/pathb_daemon.sh"; } && echo 1 || echo 0)" \
+    "pathb_daemon.sh knobs_once sets MIB3_SHIM_PPID=on via the shared writer"
 chk P9d_up_sh_pin "$(grep -q "${MD5A:-zzz}" "$REPO/up.sh" && echo 1 || echo 0)" "up.sh pins this build"
 chk P9e_inject_pin "$(grep -q "${MD5A:-zzz}" "$REPO/src/inject/run_inject.sh" && echo 1 || echo 0)" "run_inject.sh pins this build"
 chk P9f_push_pin "$(grep -q "${MD5A:-zzz}" "$KIT/push_kit.sh" && echo 1 || echo 0)" "push_kit.sh pins this build"

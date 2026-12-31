@@ -288,13 +288,39 @@ static void *ask_socket_thread(void *argument)
     return 0;
 }
 
+static void *resolve_session_callback(const char *exactName,
+                                      const char *substringA,
+                                      const char *substringB)
+{
+    char matchedName[192];
+    void *address = lookup_symbol(exactName);
+
+    if (address) return address;
+    matchedName[0] = '\0';
+    address = shim_lookup_symbol_substrings("CarPlayAppFramework",
+                                            substringA, substringB,
+                                            matchedName, sizeof(matchedName));
+    if (address) {
+        char line[256];
+        textBuffer buffer = { line, sizeof(line) - 1, 0 };
+        line[0] = '\0';
+        text_buffer_append_string(&buffer, "resolved by dynsym substring: ");
+        text_buffer_append_string(&buffer, matchedName);
+        line[buffer.length] = '\0';
+        log_message("session-events", line);
+    }
+    return address;
+}
+
 static void ensure_session_events(void)
 {
     void *failedCallback;
 
     if (__atomic_exchange_n(&session_events_are_armed, 1, __ATOMIC_ACQ_REL)) return;
 
-    failedCallback = lookup_symbol(FAILED_CALLBACK_NAME);
+    failedCallback = resolve_session_callback(FAILED_CALLBACK_NAME,
+                                              "ServerCallbacks",
+                                              "handleSessionFailed");
     if (failedCallback) {
         original_session_failed_xor = (word64)failedCallback ^ FAILED_CALLBACK_XOR_KEY;
         scan_writable_for_value((word64)failedCallback,
@@ -325,9 +351,13 @@ void AirPlayReceiverSessionSetDelegate(void *session, void *table)
             entryCount = DELEGATE_TABLE_MAX_ENTRIES;
 
         if (!original_session_started)
-            original_session_started = lookup_symbol(STARTED_CALLBACK_NAME);
+            original_session_started = resolve_session_callback(STARTED_CALLBACK_NAME,
+                                                                "SessionCallbacks",
+                                                                "handleSessionStarted");
         if (!original_session_finalized)
-            original_session_finalized = lookup_symbol(FINALIZED_CALLBACK_NAME);
+            original_session_finalized = resolve_session_callback(FINALIZED_CALLBACK_NAME,
+                                                                  "SessionCallbacks",
+                                                                  "handleSessionFinalized");
 
         memcpy(delegate_table, table, entryCount * sizeof(void *));
         for (index = 0; index < entryCount; index++) {

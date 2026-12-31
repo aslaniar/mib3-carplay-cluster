@@ -383,7 +383,10 @@ def main():
         if not lib_base:
             print("[!] %s not mapped in the target" % lib)
             return 1
-        lib_syms = elf_dynsym("/lge/app_rw/lib64/" + lib)
+        lib_syms, lib_path = lib_syms_for(pid, lib)
+        if not lib_syms:
+            print("[!] cannot read the dynsym of %s (not mapped and not on disk)" % lib)
+            return 1
         if sym not in lib_syms:
             print("[!] %s not defined in %s" % (sym, lib))
             return 1

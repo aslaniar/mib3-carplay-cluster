@@ -88,6 +88,9 @@ if [ -x "$HOSTBIN" ]; then
   if "$HOSTBIN" >"$OUT/hook.log" 2>&1; then
     chk N3_hook_behaviour "$(grep -q '  ok ' "$OUT/hook.log" && echo 1 || echo 0)" "$(grep -c '  ok ' "$OUT/hook.log") checks"
     chk N4_fail_open "$(grep -q 'fail-open' "$OUT/hook.log" && echo 1 || echo 0)" "malformed input forwarded"
+    chk N4b_tech_fallback "$(grep -q 'tech fallback: unknown CarPlay id' "$OUT/hook.log" && echo 1 || echo 0)" "tech=1 unknown id dropped in filter mode"
+    chk N4c_tech_knob "$(grep -q 'MIB3_SHIM_NAVTEXT_TECH=0: unknown CarPlay id' "$OUT/hook.log" && echo 1 || echo 0)" "TECH=0 restores exact-id filter"
+    chk N4d_suffix_path "$(grep -q 'suffix path: /other/dir/Simple_Socket matches' "$OUT/hook.log" && grep -q 'suffix path: /tmp/Simple_SocketX does not match' "$OUT/hook.log" && echo 1 || echo 0)" "Simple_Socket basename suffix path match"
     chk N5_live_knob "$(grep -q 'live knob' "$OUT/hook.log" && echo 1 || echo 0)" "off takes effect per record"
     chk N6_fd_safety "$(grep -q 'fd reuse: the unrelated socket' "$OUT/hook.log" && echo 1 || echo 0)" "reused fd not swallowed"
     echo "    $(tail -1 "$OUT/hook.log")"
@@ -145,8 +148,10 @@ fi
 
 echo
 echo "############ N12: the kit carries the knob and this pin ############"
-chk N12a_kit_sets_knob "$(grep -q 'MIB3_SHIM_NAVTEXT=filter' "$KIT/pathb_daemon.sh" && echo 1 || echo 0)" \
-    "pathb_daemon.sh sets the gate"
+chk N12a_kit_sets_knob "$( { grep -q 'mib3_write_shim_cfg' "$KIT/pathb_daemon.sh" \
+                           && grep -q '_mib3_nt=filter' "$KIT/mib3_env.sh" \
+                           && grep -q 'MIB3_SHIM_NAVTEXT=\$_mib3_nt' "$KIT/mib3_env.sh"; } && echo 1 || echo 0)" \
+    "pathb_daemon.sh sets the gate via the shared cfg writer"
 # the boot scripts write the knob to /dev/shm/mib3shim.cfg; the gate must read
 # it from the config store (the 2026-12-28 field regression: cfg-only knob was
 # invisible to the env-only gate).  N3-N7's cfg-knob checks cover the gate side.
@@ -154,11 +159,12 @@ chk N12g_gate_reads_cfg "$( { grep -q 'mib3_navtext_set_knob_lookup' "$SHIMDIR/s
                            && grep -q 'shim_config_get' "$SHIMDIR/shim_navtext_glue.c" \
                            && $READELF --dyn-syms "$BIN/mib3shim.so" | grep -q 'mib3_navtext_set_knob_lookup'; } && echo 1 || echo 0)" \
     "the glue wires the shim config store into the nav-text gate"
-chk N12b_safe_area "$(grep -q 'MIB3_SHIM_VA_INITIAL=2' "$KIT/pathb_daemon.sh" && echo 1 || echo 0)" \
-    "pathb_daemon.sh sets the tuned safe area"
-chk N12f_safe_box "$( { grep -q 'MIB3_SHIM_VA2=0,0,1280,480,0,10,1280,400' "$KIT/pathb_daemon.sh" \
-                    && grep -q 'MIB3_SHIM_VA2=0,0,1280,480,0,10,1280,400' "$REPO/up.sh"; } && echo 1 || echo 0)" \
-    "both places carry the safe box dropped 10 px"
+chk N12b_safe_area "$( ( . "$KIT/mib3_env.sh"; [ "$(mib3_mode_vi off)" = "2" ] && echo 1 || echo 0 ) )" \
+    "the shared cfg writer sets the tuned safe area (vi 2)"
+chk N12f_safe_box "$( { grep -q 'MIB3_SHIM_VA2=0,0,1280,480,0,10,1280,400' "$KIT/mib3_env.sh" \
+                    && grep -q 'mib3_write_shim_cfg' "$REPO/up.sh" \
+                    && grep -q 'mib3_write_shim_cfg' "$KIT/pathb_daemon.sh"; } && echo 1 || echo 0)" \
+    "shared writer carries the safe box dropped 10 px for every caller"
 chk N12c_up_sh_pin "$(grep -q "${MD5A:-zzz}" "$REPO/up.sh" && echo 1 || echo 0)" "up.sh pins this build"
 chk N12d_inject_pin "$(grep -q "${MD5A:-zzz}" "$REPO/src/inject/run_inject.sh" && echo 1 || echo 0)" "run_inject.sh pins this build"
 chk N12e_push_pin "$(grep -q "${MD5A:-zzz}" "$KIT/push_kit.sh" && echo 1 || echo 0)" "push_kit.sh pins this build"

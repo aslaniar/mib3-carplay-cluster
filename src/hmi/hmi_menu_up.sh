@@ -40,8 +40,7 @@ while [ "$i" -lt 120 ]; do   # up to ~10 minutes after boot
     [ -r "$d/cmdline" ] || continue
     c=$(tr "\0" " " < "$d/cmdline" 2>/dev/null)
     case "$c" in
-      "$JAVA "*)
-        case "$c" in *MIBMain*) HMI_PID=${d#/proc/} ;; esac ;;
+      *MIBMain*) HMI_PID=${d#/proc/}; break ;;
     esac
   done
   [ -n "$HMI_PID" ] && break
@@ -49,6 +48,41 @@ while [ "$i" -lt 120 ]; do   # up to ~10 minutes after boot
   i=$((i + 1))
 done
 [ -n "$HMI_PID" ] || { mlog "menu: HMI JVM not found after ~10 min"; exit 1; }
+
+# ---- discover java / lib dir / tools.jar from the live JVM (fallbacks kept) -
+_cand_java=""
+_cand_root=""
+if [ -e "/proc/$HMI_PID/exe" ]; then
+  _exe=$(readlink "/proc/$HMI_PID/exe" 2>/dev/null)
+  case "$_exe" in
+    */bin/java)
+      _cand_java=$_exe
+      _cand_root=${_exe%/bin/java} ;;
+  esac
+fi
+if [ -z "$_cand_root" ] && [ -r "/proc/$HMI_PID/maps" ]; then
+  _libjvm=$(sed -n 's/.*[[:space:]]\(\/[^ ]*libjvm\.so\).*/\1/p' "/proc/$HMI_PID/maps" 2>/dev/null | head -n 1)
+  case "$_libjvm" in
+    */server/libjvm.so)
+      _cand_root=${_libjvm%/jre/lib/*/server/libjvm.so}
+      [ "$_cand_root" = "$_libjvm" ] && _cand_root=${_libjvm%/lib/*/server/libjvm.so}
+      [ "$_cand_root" = "$_libjvm" ] && _cand_root="" ;;
+  esac
+fi
+if [ -n "$_cand_java" ] && [ -x "$_cand_java" ]; then JAVA=$_cand_java; fi
+_roots="$_cand_root"
+case "$_cand_root" in */jre) _roots="$_roots ${_cand_root%/jre}" ;; esac
+_roots="$_roots /lge/hmi/jvm ${JAVA%/bin/java}"
+for _r in $_roots; do
+  [ -n "$_r" ] || continue
+  for _d in "$_r/lib/aarch64" "$_r/jre/lib/aarch64" "$_r/lib/arm64" "$_r/jre/lib/arm64" "$_r/lib" "$_r/jre/lib"; do
+    if [ -f "$_d/libattach.so" ]; then JLIB=$_d; break; fi
+  done
+  for _f in "$_r/lib/tools.jar" "$_r/../lib/tools.jar" "$_r/tools.jar"; do
+    if [ -f "$_f" ]; then TJAR=$_f; break; fi
+  done
+done
+mlog "menu: paths java=$JAVA lib=$JLIB tools=$TJAR (HMI pid $HMI_PID)"
 
 # ---- attach ONE agent per JVM ----------------------------------------------
 if [ -f "$MARK" ] && [ "$(cat "$MARK" 2>/dev/null)" = "$HMI_PID" ]; then
@@ -72,6 +106,8 @@ fi
 
 # ---- start the persistent mode watcher (once) ------------------------------
 W=carplay_mode_watch.sh
+cp -f "$SRC/mib3_env.sh" "$HL/mib3_env.sh" 2>/dev/null || true
+chmod 644 "$HL/mib3_env.sh" 2>/dev/null || true
 RUN=0
 for d in /proc/[0-9]*; do
   [ -r "$d/cmdline" ] || continue

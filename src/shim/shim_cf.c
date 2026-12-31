@@ -63,6 +63,294 @@ void *lookup_symbol(const char *symbolName)
 #endif
 }
 
+/* ---- mapped-ELF dynsym substring lookup ---------------------------------
+ * Used only when the exact dlsym() name misses (a rebuilt/recompiled
+ * framework).  The unit build is -nostdlib and has no lseek/pread on the
+ * libc allowlist, so a 64-bit little-endian AArch64 ELF is read through
+ * open/read/close with a small sequential skip. */
+static unsigned int cf_rd16(const unsigned char *p)
+{
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8);
+}
+
+static unsigned int cf_rd32(const unsigned char *p)
+{
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8)
+         | ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+
+static unsigned long cf_rd64(const unsigned char *p)
+{
+    return (unsigned long)cf_rd32(p)
+         | ((unsigned long)cf_rd32(p + 4) << 32);
+}
+
+static int cf_read_at(const char *path, unsigned long offset,
+                      void *buffer, unsigned long length)
+{
+    unsigned char scratch[512];
+    unsigned char *out = (unsigned char *)buffer;
+    unsigned long done = 0;
+    int fd = open(path, 0 /* O_RDONLY */);
+    if (fd < 0) return 0;
+    while (offset > 0) {
+        unsigned long chunk = offset > sizeof(scratch) ? sizeof(scratch) : offset;
+        long got = read(fd, scratch, chunk);
+        if (got <= 0) { close(fd); return 0; }
+        offset -= (unsigned long)got;
+    }
+    while (done < length) {
+        long got = read(fd, out + done, length - done);
+        if (got <= 0) { close(fd); return 0; }
+        done += (unsigned long)got;
+    }
+    close(fd);
+    return 1;
+}
+
+static int cf_string_contains(const char *text, const char *needle)
+{
+    unsigned long i, j;
+    if (!needle || !needle[0]) return 1;
+    if (!text) return 0;
+    for (i = 0; text[i]; i++) {
+        for (j = 0; needle[j] && text[i + j] == needle[j]; j++) {}
+        if (!needle[j]) return 1;
+    }
+    return 0;
+}
+
+static int cf_buffer_contains(const char *text, unsigned long textLength,
+                              const char *needle)
+{
+    unsigned long needleLength = 0;
+    unsigned long i, j;
+    if (!needle || !needle[0]) return 1;
+    while (needle[needleLength]) needleLength++;
+    if (textLength < needleLength) return 0;
+    for (i = 0; i + needleLength <= textLength; i++) {
+        for (j = 0; j < needleLength && text[i + j] == needle[j]; j++) {}
+        if (j == needleLength) return 1;
+    }
+    return 0;
+}
+
+static unsigned long cf_bounded_strlen(const char *text, unsigned long max)
+{
+    unsigned long length = 0;
+    while (length < max && text[length]) length++;
+    return length;
+}
+
+static int cf_elf_find_symbol(const char *path,
+                              const char *substringA, const char *substringB,
+                              unsigned long *valueOut,
+                              char *nameOut, unsigned long nameCap)
+{
+    unsigned char header[64];
+    unsigned char *sections = 0;
+    unsigned char *symbols = 0;
+    char *strings = 0;
+    unsigned long sectionOffset, sectionBytes;
+    unsigned int sectionEntrySize, sectionCount;
+    unsigned int index, dynIndex = 0, linkIndex;
+    int foundDyn = 0, found = 0;
+
+    if (!cf_read_at(path, 0, header, sizeof(header))) return 0;
+    if (header[0] != 0x7f || header[1] != 'E' || header[2] != 'L'
+        || header[3] != 'F') return 0;
+    if (header[4] != 2 || header[5] != 1) return 0;          /* ELF64 LSB */
+    if (cf_rd16(header + 0x12) != 183) return 0;             /* AArch64 */
+    sectionOffset = cf_rd64(header + 0x28);
+    sectionEntrySize = cf_rd16(header + 0x3a);
+    sectionCount = cf_rd16(header + 0x3c);
+    if (sectionEntrySize < 64 || sectionCount == 0 || sectionCount > 4096)
+        return 0;
+    sectionBytes = (unsigned long)sectionCount * sectionEntrySize;
+    if (sectionBytes > (8UL << 20)) return 0;
+    sections = (unsigned char *)malloc(sectionBytes);
+    if (!sections) return 0;
+    if (!cf_read_at(path, sectionOffset, sections, sectionBytes))
+        goto done;
+
+    for (index = 0; index < sectionCount; index++) {
+        unsigned char *section = sections + (unsigned long)index * sectionEntrySize;
+        if (cf_rd32(section + 4) == 11 /* SHT_DYNSYM */) {
+            dynIndex = index;
+            foundDyn = 1;
+            break;
+        }
+    }
+    if (!foundDyn) goto done;
+    {
+        unsigned char *dyn = sections + (unsigned long)dynIndex * sectionEntrySize;
+        unsigned long symbolOffset = cf_rd64(dyn + 24);
+        unsigned long symbolSize = cf_rd64(dyn + 32);
+        unsigned long symbolEntrySize = cf_rd64(dyn + 56);
+        unsigned long stringOffset, stringSize, symbolCursor;
+        unsigned char *str;
+        linkIndex = cf_rd32(dyn + 40);
+        if (linkIndex >= sectionCount || symbolSize == 0
+            || symbolSize > (8UL << 20)) goto done;
+        if (symbolEntrySize < 24) symbolEntrySize = 24;
+        str = sections + (unsigned long)linkIndex * sectionEntrySize;
+        if (cf_rd32(str + 4) != 3 /* SHT_STRTAB */) goto done;
+        stringOffset = cf_rd64(str + 24);
+        stringSize = cf_rd64(str + 32);
+        if (stringSize == 0 || stringSize > (8UL << 20)) goto done;
+
+        symbols = (unsigned char *)malloc(symbolSize);
+        strings = (char *)malloc(stringSize);
+        if (!symbols || !strings) goto done;
+        if (!cf_read_at(path, symbolOffset, symbols, symbolSize)) goto done;
+        if (!cf_read_at(path, stringOffset, strings, stringSize)) goto done;
+
+        for (symbolCursor = 0; symbolCursor + 24 <= symbolSize;
+             symbolCursor += symbolEntrySize) {
+            unsigned char *entry = symbols + symbolCursor;
+            unsigned int nameOffset = cf_rd32(entry);
+            unsigned int sectionIndex = cf_rd16(entry + 6);
+            unsigned long value = cf_rd64(entry + 8);
+            const char *name;
+            unsigned long maxLength, nameLength;
+            if (nameOffset >= stringSize || value == 0 || sectionIndex == 0)
+                continue;
+            name = strings + nameOffset;
+            maxLength = stringSize - nameOffset;
+            nameLength = cf_bounded_strlen(name, maxLength);
+            if (nameLength == maxLength) continue;
+            if (!cf_buffer_contains(name, nameLength, substringA)
+                || !cf_buffer_contains(name, nameLength, substringB))
+                continue;
+            if (nameOut && nameCap > 0) {
+                unsigned long copyLength = nameLength < nameCap - 1
+                                         ? nameLength : nameCap - 1;
+                unsigned long k;
+                for (k = 0; k < copyLength; k++) nameOut[k] = name[k];
+                nameOut[copyLength] = '\0';
+            }
+            *valueOut = value;
+            found = 1;
+            break;
+        }
+    }
+
+done:
+    if (symbols) free(symbols);
+    if (strings) free(strings);
+    if (sections) free(sections);
+    return found;
+}
+
+static const char *cf_next_maps_token(char **cursor)
+{
+    char *p = *cursor;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p) { *cursor = p; return 0; }
+    {
+        char *token = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        if (*p) { *p = '\0'; p++; }
+        *cursor = p;
+        return token;
+    }
+}
+
+static unsigned long cf_hex_value(const char *text)
+{
+    unsigned long value = 0;
+    unsigned int index = 0;
+    while (text && text[index]) {
+        char c = text[index];
+        int nibble;
+        if (c >= '0' && c <= '9') nibble = c - '0';
+        else if (c >= 'a' && c <= 'f') nibble = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') nibble = c - 'A' + 10;
+        else break;
+        value = (value << 4) | (unsigned long)nibble;
+        index++;
+    }
+    return value;
+}
+
+void *shim_lookup_symbol_substrings(const char *preferredPathPart,
+                                    const char *substringA,
+                                    const char *substringB,
+                                    char *matchedNameOut,
+                                    unsigned long matchedNameCap)
+{
+    int pass;
+
+    if (matchedNameOut && matchedNameCap > 0) matchedNameOut[0] = '\0';
+    if (!substringA) substringA = "";
+    if (!substringB) substringB = "";
+    for (pass = 0; pass < 2; pass++) {
+        char line[512];
+        unsigned long lineLength = 0;
+        int descriptor = open("/proc/self/maps", 0 /* O_RDONLY */);
+        if (descriptor < 0) return 0;
+        for (;;) {
+            char chunk[1024];
+            long received = read(descriptor, chunk, sizeof(chunk));
+            long index;
+            if (received <= 0) break;
+            for (index = 0; index < received; index++) {
+                if (chunk[index] != '\n') {
+                    if (lineLength < sizeof(line) - 1)
+                        line[lineLength++] = chunk[index];
+                    continue;
+                }
+                line[lineLength] = '\0';
+                lineLength = 0;
+                {
+                    char *cursor = line;
+                    const char *range = cf_next_maps_token(&cursor);
+                    const char *perms = cf_next_maps_token(&cursor);
+                    const char *offsetText = cf_next_maps_token(&cursor);
+                    const char *device = cf_next_maps_token(&cursor);
+                    const char *inode = cf_next_maps_token(&cursor);
+                    const char *mappedPath;
+                    unsigned long base;
+                    int isPreferred;
+                    while (*cursor == ' ' || *cursor == '\t') cursor++;
+                    mappedPath = *cursor ? cursor : 0;
+                    (void)device; (void)inode;
+                    if (!range || !perms || !offsetText || !mappedPath) continue;
+                    if (cf_hex_value(offsetText) != 0) continue;
+                    if (mappedPath[0] != '/') continue;
+                    if (!cf_string_contains(range, "-")) continue;
+                    base = cf_hex_value(range);
+                    if (!base) continue;
+                    isPreferred = preferredPathPart
+                                && cf_string_contains(mappedPath, preferredPathPart);
+                    if (pass == 0 && !isPreferred) continue;
+                    if (pass == 1 && isPreferred) continue;
+                    {
+                        unsigned long value = 0;
+                        char name[192];
+                        name[0] = '\0';
+                        if (cf_elf_find_symbol(mappedPath, substringA, substringB,
+                                               &value, name, sizeof(name))) {
+                            close(descriptor);
+                            if (matchedNameOut && matchedNameCap > 0) {
+                                unsigned long k = 0;
+                                while (name[k] && k < matchedNameCap - 1) {
+                                    matchedNameOut[k] = name[k];
+                                    k++;
+                                }
+                                matchedNameOut[k] = '\0';
+                            }
+                            return (void *)(base + value);
+                        }
+                    }
+                }
+            }
+        }
+        close(descriptor);
+    }
+    return 0;
+}
+
 void resolve_all_symbols(void)
 {
     shim_config_load_if_changed();

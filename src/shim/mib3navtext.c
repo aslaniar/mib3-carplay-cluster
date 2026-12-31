@@ -79,6 +79,9 @@
  *                               given car.
  *
  *   MIB3_SHIM_NAVTEXT_DROP=100,101,102  (default) the ids filter drops
+ *   MIB3_SHIM_NAVTEXT_TECH=off          disable the tech==1 fallback in filter
+ *                                       mode (default on: every valid CarPlay
+ *                                       record is dropped in filter mode)
  *   MIB3_SHIM_NAVTEXT_PATH=/tmp/Simple_Socket     the target socket
  *
  * The socket is the real one in every mode: a hook never replaces the fd, never
@@ -286,15 +289,25 @@ static int nt_unix_path(const void *sa, unsigned int len, char *out, int cap)
   return 1;
 }
 
+static int nt_path_is_target(const char *p)
+{
+  int k, last = -1;
+  if (!p || g_path_len <= 0) return 0;
+  /* the configured path matches exactly: "/tmp/Simple_SocketX" is different */
+  for (k = 0; k < g_path_len; k++) if (p[k] != g_path[k]) break;
+  if (k == g_path_len && p[g_path_len] == 0) return 1;
+  /* also accept the socket under another directory: basename must be exact */
+  for (k = 0; p[k]; k++) if (p[k] == '/') last = k;
+  if (last < 0) return 0;
+  return nt_eq(p + last + 1, "Simple_Socket");
+}
+
 static int nt_is_target(const void *sa, unsigned int len)
 {
   char p[112];
-  int k;
   if (g_path_len <= 0) return 0;
   if (!nt_unix_path(sa, len, p, (int)sizeof(p))) return 0;
-  /* the path must match exactly: "/tmp/Simple_SocketX" is a different socket */
-  for (k = 0; k < g_path_len; k++) if (p[k] != g_path[k]) return 0;
-  return p[g_path_len] == 0;
+  return nt_path_is_target(p);
 }
 
 static void nt_fd_add(int fd)
@@ -365,7 +378,8 @@ static void nt_note_path(const char *p)
   g_npaths_seen++;
   b.p = ln; b.cap = (int)sizeof(ln); b.n = 0; ln[0] = 0;
   nb_s(&b, "unix connect path="); nb_s(&b, p);
-  nb_s(&b, (nt_eq(p, g_path) ? "   <- the gate's target" : ""));
+  if (nt_eq(p, g_path)) nb_s(&b, "   <- the gate's target");
+  else if (nt_path_is_target(p)) nb_s(&b, "   <- the gate's target (basename match)");
   nt_log(ln);
 }
 
@@ -386,12 +400,14 @@ static void nt_scan_fds(void)
   for (fd = 0; fd < 1024; fd++){
     nt_sockaddr_un u;
     unsigned int len = (unsigned int)sizeof(u);
-    int i, k, ok = 1;
+    char p[109];
+    int i, k;
     for (i = 0; i < (int)sizeof(u); i++) ((char *)&u)[i] = 0;
     if (getpeername(fd, (void *)&u, &len) != 0) continue;
     if (len < 2 || u.family != NT_AF_UNIX) continue;
-    for (k = 0; k < g_path_len; k++) if (u.path[k] != g_path[k]) { ok = 0; break; }
-    if (ok && u.path[g_path_len] == 0) nt_fd_add(fd);
+    for (k = 0; k < (int)sizeof(u.path) && u.path[k]; k++) p[k] = u.path[k];
+    p[k] = 0;
+    if (nt_path_is_target(p)) nt_fd_add(fd);
   }
 }
 
@@ -473,6 +489,17 @@ static int nt_wants_event(nt_u32 evt)
   return 0;
 }
 
+/* The filter's cheap fallback for a CarPlay build/session whose guidance id
+ * is not in the configured list: every valid technology==1 record is dropped.
+ * Default on; MIB3_SHIM_NAVTEXT_TECH=0/off/no restores exact-id filtering. */
+static int nt_tech_fallback_enabled(void)
+{
+  char v[16];
+  if (!nt_knob("MIB3_SHIM_NAVTEXT_TECH", v, (unsigned long)sizeof(v))) return 1;
+  if (nt_eq(v, "0") || nt_eq(v, "off") || nt_eq(v, "no") || nt_eq(v, "none")) return 0;
+  return 1;
+}
+
 /* ==========================================================================
  * The hooks are kept thin: nothing here blocks, allocates or logs for an fd
  * that is not the target.
@@ -527,18 +554,25 @@ long mib3_navtext_send(int fd, const void *buf, unsigned long n, int flags)
         for (k = 0; k < 12 && (unsigned long)k < n; k++){ if (k) nb_c(&b, '.'); nb_hex(&b, p[k], 2); }
         nt_log(ln);
       }
-    } else if (mode == NT_MODE_ALL || (mode == NT_MODE_FILTER && nt_wants_event(evt))){
-      g_dropped++;
-      if (g_dropped <= 8 || (g_dropped % 64) == 0){
-        char ln[176]; nt_buf b = { ln, (int)sizeof(ln), 0 };
-        nb_s(&b, (mode == NT_MODE_ALL) ? "DROP(all)" : "DROP");
-        nb_s(&b, " evt="); nb_u(&b, (nt_u64)evt);
-        nb_s(&b, " tech="); nb_u(&b, (nt_u64)tech);
-        nb_s(&b, " n="); nb_u(&b, (nt_u64)n);
-        nb_s(&b, " dropped="); nb_u(&b, g_dropped);
-        nt_log(ln);
+    } else if (mode == NT_MODE_ALL || mode == NT_MODE_FILTER){
+      int idDrop = (mode == NT_MODE_FILTER) ? nt_wants_event(evt) : 0;
+      int techDrop = (mode == NT_MODE_FILTER && !idDrop && tech == 1
+                      && nt_tech_fallback_enabled());
+      if (mode == NT_MODE_ALL || idDrop || techDrop){
+        g_dropped++;
+        if (g_dropped <= 8 || (g_dropped % 64) == 0){
+          char ln[176]; nt_buf b = { ln, (int)sizeof(ln), 0 };
+          nb_s(&b, (mode == NT_MODE_ALL) ? "DROP(all)"
+                  : (techDrop ? "DROP(tech)" : "DROP"));
+          nb_s(&b, " evt="); nb_u(&b, (nt_u64)evt);
+          nb_s(&b, " tech="); nb_u(&b, (nt_u64)tech);
+          nb_s(&b, " n="); nb_u(&b, (nt_u64)n);
+          nb_s(&b, " dropped="); nb_u(&b, g_dropped);
+          nt_log(ln);
+        }
+        return (long)n;           /* the sender sees a clean, full write */
       }
-      return (long)n;             /* the sender sees a clean, full write */
+      g_passed++;
     } else {
       g_passed++;
     }

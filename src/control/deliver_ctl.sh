@@ -37,7 +37,7 @@
 # THE GATE CONTRACT (2026-12-17, LANE_ORACLELESS_GATES -- do not re-derive):
 #   NO gate decides pass/fail from a LOG any more.  The observables, in order:
 #     1. THE KERNEL: a live MS-S TransportStream is a UDP socket bound to
-#        $SPORT (42989, decompiled TransportStream ctor: socket, SO_REUSEPORT,
+#        $SPORT (decompiled TransportStream ctor: socket, SO_REUSEPORT,
 #        SO_PRIORITY, bind(streamParameters source port); ~TransportStream
 #        close()s it).  /proc/net/udp{,6} says who holds it: uid 961
 #        (sint_sec_display) = MS-S, the sender pidfile's fd = ours, nobody =
@@ -64,11 +64,15 @@
 #   THE LABEL TRAP.)
 # ============================================================================
 set -u
+_HERE=$(cd "$(dirname "$0")" 2>/dev/null && pwd || echo /tmp/kit)
+for _lib in "${MIB3_ENV_SH:-}" "$_HERE/mib3_env.sh" /tmp/kit/mib3_env.sh; do
+  [ -n "$_lib" ] && [ -f "$_lib" ] && { . "$_lib"; break; }
+done
 # All of these are overridable so the controller can be exercised against a MOCK RSI
-# on the desk (harness/run_delivery.sh).  On the unit the defaults are the live values.
+# on the desk (harness/run_delivery.sh).  On the unit they are discovered.
 RSI="${MIB3_DLV_RSI:-127.0.0.1}"
-DMP="${MIB3_DLV_DMP:-49600}"      # displaymanagement
-MRP="${MIB3_DLV_MRP:-49500}"      # maprenderer
+DMP="${MIB3_DLV_DMP:-}"           # displaymanagement (discovered if unset)
+MRP="${MIB3_DLV_MRP:-}"           # maprenderer (discovered if unset)
 LOGPORT="${MIB3_DLV_LOGPORT:-54321}"  # trace-daemon merged log (DIAGNOSTICS only)
 SPNAME=navi-kombi-streamparameters
 NAVNAME=navi-kombi-renderingsurface
@@ -80,18 +84,17 @@ NAVID=33          # the car nav engine's own ivi surface (name navi-kombi-render
 # A live MS-S TransportStream == a UDP socket bound to $SPORT.  All three paths
 # are overridable so the desk bench can point them at a MOCKED /proc (macOS has
 # none), exactly like MIB3_DLV_RSI points the RSI at a mock.
-SPORT="${MIB3_DLV_SPORT:-42989}"            # MS-S's cluster UDP SOURCE port
+SPORT="${MIB3_DLV_SPORT:-}"                 # MS-S's cluster UDP SOURCE port (required)
 CLW="${MIB3_DLV_W:-1280}"                   # cluster surface width (passed by daemon)
 CLH="${MIB3_DLV_H:-480}"                    # cluster surface height (passed by daemon)
 UDP6F="${MIB3_DLV_UDP6:-/proc/net/udp6}"    # kernel UDP tables (mock on the desk)
 UDPF="${MIB3_DLV_UDP:-/proc/net/udp}"
 MSSUID="${MIB3_DLV_MSS_UID:-}"              # resolved dynamically from /proc if unset
 if [ -z "$MSSUID" ]; then
-  _mp0=$(pidof multi-screen-server 2>/dev/null | awk '{print $1}')
+  _mp0=$(mib3_mss_pids 2>/dev/null | head -n 1)
   if [ -n "${_mp0:-}" ] && [ -r "/proc/$_mp0/status" ]; then
     MSSUID=$(awk '/^Uid:/{print $2; exit}' "/proc/$_mp0/status" 2>/dev/null)
   fi
-  case "${MSSUID:-}" in ''|*[!0-9]*) MSSUID=961 ;; esac
 fi
 SENDPIDF="${MIB3_DLV_SENDER_PIDF:-/dev/shm/pathb_sender.pid}"  # our sender (uid 0)
 OURSUID="${MIB3_DLV_OURS_UID:-}"            # bench convenience: uid -> ours
@@ -123,6 +126,13 @@ OSTATE="$OPID.state"
 bc() { printf '[%s] %s\n' "$(date -u +%Y%m%dT%H%M%SZ)" "$*" >> "$BCF" 2>/dev/null; sync 2>/dev/null; \
        printf '[bc] %s\n' "$*"; }
 say() { printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
+
+if [ -z "$DMP" ]; then DMP=$(mib3_dmp_port 2>/dev/null) || DMP=""; fi
+if [ -z "$DMP" ]; then
+  say "FAIL: displaymanagement RSI endpoint not found (set MIB3_DLV_DMP to override)"
+  exit 1
+fi
+if [ -z "$MRP" ]; then MRP=$(mib3_mrp_port 2>/dev/null) || MRP=""; fi
 
 # ---------------------------------------------------------------------------
 # TIME, and the SUB-SECOND WAIT.
@@ -307,6 +317,7 @@ otail() { tail -c "${MIB3_DLV_ORACLE_TAIL:-2000000}" "$MSSLOG" 2>/dev/null; }
 # --- tiny RSI helpers ----------------------------------------------------------
 have() { command -v "$1" >/dev/null 2>&1; }
 pids_of() { if have pidof; then pidof "$1" 2>/dev/null; elif have pgrep; then pgrep -x "$1" 2>/dev/null; fi; }
+mss_pids() { mib3_mss_pids 2>/dev/null; }
 
 # --- THE KERNEL PORT VIEW ------------------------------------------------------
 # /proc/net/udp{,6} line: sl local_address rem_address st tx:rx tr tm->when
@@ -329,6 +340,9 @@ pid_holds_inode() {   # pid_holds_inode <pid> <inode> -> 0 when pid owns socket:
 }
 port_probe() {   # sets PP_CLS PP_INO PP_UID PP_SRC; always returns 0
   PP_CLS=free; PP_INO=""; PP_UID=""; PP_SRC=""
+  case "${SPORT:-}" in
+    ''|*[!0-9]*) PP_CLS=unknown; return 0 ;;
+  esac
   _hex="$(printf '%04X' "$SPORT" 2>/dev/null)"
   case "$_hex" in ''|*[!0-9A-Fa-f]*) return 0 ;; esac
   _hit=""
@@ -347,7 +361,7 @@ port_probe() {   # sets PP_CLS PP_INO PP_UID PP_SRC; always returns 0
   if [ -n "$PP_UID" ] && [ "$PP_UID" = "$MSSUID" ]; then PP_CLS=mss; return 0; fi
   # uid is primary; the fd scan catches a train where MS-S runs as another uid
   if [ -n "$PP_INO" ]; then
-    for _mp in $(pids_of multi-screen-server); do
+    for _mp in $(mss_pids); do
       if pid_holds_inode "$_mp" "$PP_INO"; then PP_CLS=mss; return 0; fi
     done
     _sp="$(cat "$SENDPIDF" 2>/dev/null)"
@@ -548,13 +562,13 @@ oracle_tail() {
 # process owns no /proc/<pid>/fd worth reading.
 msf_fds() {
   if [ -n "${MIB3_DLV_FDS_CMD:-}" ]; then sh -c "$MIB3_DLV_FDS_CMD" 2>/dev/null; return 0; fi
-  ls -l /proc/"$(pids_of multi-screen-server)"/fd 2>/dev/null | grep -cE 'video|ion|dri'
+  ls -l /proc/"$(mss_pids)"/fd 2>/dev/null | grep -cE 'video|ion|dri'
 }
 # is the fd view USABLE at all?  (no /proc and no seam -> the count is "0"
 # because the ls failed, which must read as "unknown", not "parked")
 fds_view() {
   [ -n "${MIB3_DLV_FDS_CMD:-}" ] && return 0
-  _mp="$(pids_of multi-screen-server)"
+  _mp="$(mss_pids)"
   [ -n "$_mp" ] && [ -d "/proc/$_mp/fd" ]
 }
 
@@ -677,7 +691,7 @@ do_restore() {
 do_verify() {
   _ok=1
   R="$(uris)"; GOT="$(id_of "$R" $OURNAME)"; [ "$GOT" = "$OURID" ] || { say "VERIFY FAIL: our element id='$GOT' (want $OURID)"; _ok=0; }
-  [ -n "$(pids_of multi-screen-server)" ] || { say "VERIFY FAIL: multi-screen-server not running"; _ok=0; }
+  [ -n "$(mss_pids)" ] || { say "VERIFY FAIL: multi-screen-server not running/found"; _ok=0; }
   # the kernel view (Path A expects MS-S streaming OUR element, so MS-S owns
   # the port; Path B holders see 'ours' and that is also correct -- the verb
   # runs only from the Path A flows)
@@ -1332,6 +1346,12 @@ handover_back() {
 do_handover() {
   _st="${1:-full}"
   _to="${2:-}"
+  case "${SPORT:-}" in
+    ''|*[!0-9]*)
+      say "HANDOVER NO-GO: multi-screen-server source port is unknown (set MIB3_DLV_SPORT to override)"
+      return 1 ;;
+  esac
+  [ -n "$(mss_pids)" ] || { say "HANDOVER NO-GO: multi-screen-server process not found"; return 1; }
   bc "handover:start stage=$_st"
   # The capture is DIAGNOSTICS ONLY (opt-out via MIB3_DLV_ORACLE=0 from
   # pathb_daemon.sh so long drives don't write 8 MB/min to tmpfs).
@@ -1379,6 +1399,9 @@ do_handover() {
 
 
 do_portstate() {   # read-only operator/test verb: who owns udp/$SPORT right now
+  case "${SPORT:-}" in
+    ''|*[!0-9]*) say "portstate: multi-screen-server source port is unknown (set MIB3_DLV_SPORT)"; return 1 ;;
+  esac
   if ! port_view; then
     say "portstate: no /proc port view ($UDP6F / $UDPF unreadable)"
     return 1

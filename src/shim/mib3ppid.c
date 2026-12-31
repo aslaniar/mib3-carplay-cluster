@@ -87,7 +87,9 @@
 #include "../mib3_shared.h"    /* the API this file implements + MIB3_PPID_TARGET_DEFAULT */
 
 typedef unsigned char  pp_u8;
-typedef unsigned long pp_u64;
+typedef unsigned short pp_u16;
+typedef unsigned int   pp_u32;
+typedef unsigned long  pp_u64;
 
 /* Only the libc this file needs.  The shim is built -nostdlib and without
  * headers, so these are declared by hand; the host build defines
@@ -99,6 +101,8 @@ extern void *dlsym(void *handle, const char *symbol);
 extern int   open(const char *path, int flags, ...);
 extern long  read(int fd, void *buf, unsigned long count);
 extern int   close(int fd);
+extern void *malloc(unsigned long size);
+extern void  free(void *ptr);
 #endif
 
 #define PP_TARGET_LEN 16
@@ -242,6 +246,581 @@ static void pp_log(const char *msg)
 }
 
 /* ==========================================================================
+ * Dynamic site discovery (R8830L table above stays the fallback)
+ *
+ * The sender function is located through its dynamic symbol, its bounded
+ * AArch64 instruction stream is decoded to find the three adrp+add string
+ * pointers and the movz length store adjacent to the string-pointer field.
+ * Every discovered value is verified before it replaces the static table;
+ * anything unexpected logs and leaves pp_active_sites on pp_sites.
+ * ========================================================================*/
+#define PP_SENDER_SYMBOL "_ZN12CIAP2Service18SetProductPlanUUIDEP25IdentficationMsgSelectArg"
+#define PP_MAX_LOADS 16
+#define PP_MAX_FOUND_STRINGS 8
+#define PP_MAX_PTR_STORES 32
+#define PP_MAX_IMM_STORES 32
+#define PP_MAX_FUNCTION_INSNS 512
+
+typedef struct {
+  pp_u64 vaddr;
+  pp_u64 memsz;
+  pp_u64 filesz;
+  pp_u32 flags;
+} pp_load_range;
+
+typedef struct {
+  int kind;            /* 0 unknown, 1 adrp page, 2 pointer, 3 movz scalar */
+  pp_u64 value;
+  pp_u64 insn_vaddr;
+  pp_u32 insn;
+  int immediate;
+} pp_reg_state;
+
+typedef struct {
+  pp_u64 vaddr;
+  pp_u8  bytes[16];
+} pp_found_string;
+
+typedef struct {
+  int base_reg;
+  int field_offset;
+  int string_index;
+} pp_ptr_store;
+
+typedef struct {
+  int base_reg;
+  int field_offset;
+  int immediate;
+  pp_u64 insn_vaddr;
+  pp_u32 insn;
+} pp_imm_store;
+
+static const pp_site *pp_active_sites = pp_sites;
+static pp_site        pp_dynamic_sites[PP_SITE_COUNT];
+static int            pp_sites_resolved;
+static pp_load_range  pp_loads[PP_MAX_LOADS];
+static int            pp_load_count;
+
+static pp_u16 pp_rd16(const pp_u8 *p)
+{
+  return (pp_u16)((pp_u16)p[0] | ((pp_u16)p[1] << 8));
+}
+static pp_u32 pp_rd32(const pp_u8 *p)
+{
+  return (pp_u32)p[0] | ((pp_u32)p[1] << 8)
+       | ((pp_u32)p[2] << 16) | ((pp_u32)p[3] << 24);
+}
+static pp_u64 pp_rd64(const pp_u8 *p)
+{
+  return (pp_u64)pp_rd32(p) | ((pp_u64)pp_rd32(p + 4) << 32);
+}
+static void pp_wr32(pp_u8 *p, pp_u32 v)
+{
+  p[0] = (pp_u8)(v & 0xff); p[1] = (pp_u8)((v >> 8) & 0xff);
+  p[2] = (pp_u8)((v >> 16) & 0xff); p[3] = (pp_u8)((v >> 24) & 0xff);
+}
+
+/* Read a file offset of the executable's ELF.  The host bench maps the whole
+ * pinned carplay privately at g_base (file offset == base + offset); on the
+ * unit the section headers live past the mapped LOADs, so read /proc/self/exe
+ * sequentially (open/read/close are on the -nostdlib allowlist; no lseek). */
+#if defined(MIB3PPID_HOST)
+static int pp_elf_read_at(pp_u64 offset, void *buf, unsigned long len)
+{
+  pp_u8 *out = (pp_u8 *)buf;
+  pp_u8 *base = (pp_u8 *)g_base;
+  unsigned long i;
+  if (!base) return 0;
+  for (i = 0; i < len; i++) out[i] = base[(unsigned long)offset + i];
+  return 1;
+}
+#else
+static int pp_elf_read_at(pp_u64 offset, void *buf, unsigned long len)
+{
+  pp_u8 scratch[1024];
+  pp_u8 *out = (pp_u8 *)buf;
+  unsigned long done = 0;
+  int fd = open("/proc/self/exe", 0);
+  if (fd < 0) return 0;
+  while (offset > 0) {
+    unsigned long chunk = offset > sizeof(scratch) ? sizeof(scratch) : (unsigned long)offset;
+    long got = read(fd, scratch, chunk);
+    if (got <= 0){ close(fd); return 0; }
+    offset -= (pp_u64)got;
+  }
+  while (done < len) {
+    long got = read(fd, out + done, len - done);
+    if (got <= 0){ close(fd); return 0; }
+    done += (unsigned long)got;
+  }
+  close(fd);
+  return 1;
+}
+#endif
+
+static int pp_elf_prepare(void)
+{
+  pp_u8 header[64];
+  pp_u64 phoff;
+  pp_u32 phentsize, phnum, i;
+  if (!g_base) return 0;
+  if (!pp_elf_read_at(0, header, sizeof(header))) return 0;
+  if (header[0] != 0x7f || header[1] != 'E' || header[2] != 'L' || header[3] != 'F')
+    return 0;
+  if (header[4] != 2 || header[5] != 1) return 0;       /* ELF64 LSB */
+  if (pp_rd16(header + 0x12) != 183) return 0;          /* AArch64 */
+  phoff = pp_rd64(header + 0x20);
+  phentsize = pp_rd16(header + 0x36);
+  phnum = pp_rd16(header + 0x38);
+  if (phentsize < 56 || phnum == 0 || phnum > PP_MAX_LOADS) return 0;
+  pp_load_count = 0;
+  for (i = 0; i < phnum; i++){
+    pp_u8 ph[56];
+    if (!pp_elf_read_at(phoff + (pp_u64)i * phentsize, ph, sizeof(ph))) return 0;
+    if (pp_rd32(ph + 0) != 1 /* PT_LOAD */) continue;
+    pp_loads[pp_load_count].flags = pp_rd32(ph + 4);
+    pp_loads[pp_load_count].vaddr = pp_rd64(ph + 16);
+    pp_loads[pp_load_count].filesz = pp_rd64(ph + 32);
+    pp_loads[pp_load_count].memsz = pp_rd64(ph + 40);
+    pp_load_count++;
+  }
+  return pp_load_count > 0;
+}
+
+static int pp_vaddr_in_load(pp_u64 vaddr, unsigned long length, int need_exec)
+{
+  int i;
+  for (i = 0; i < pp_load_count; i++){
+    pp_load_range *l = &pp_loads[i];
+    if ((l->flags & 4) == 0) continue;                 /* PF_R */
+    if (need_exec && (l->flags & 1) == 0) continue;    /* PF_X */
+    if (vaddr < l->vaddr) continue;
+    if (vaddr - l->vaddr + length > l->filesz) continue;
+    return 1;
+  }
+  return 0;
+}
+
+static int pp_buffer_contains(const char *buf, unsigned long len, const char *needle)
+{
+  unsigned long nlen = 0, i, j;
+  if (!needle || !needle[0]) return 1;
+  while (needle[nlen]) nlen++;
+  if (len < nlen) return 0;
+  for (i = 0; i + nlen <= len; i++){
+    for (j = 0; j < nlen && buf[i + j] == needle[j]; j++) {}
+    if (j == nlen) return 1;
+  }
+  return 0;
+}
+
+/* Scan this executable's .dynsym/.dynstr for a symbol containing needle.
+ * Returns the symbol's st_value and st_size. */
+static int pp_elf_find_symbol_substr(const char *needle, pp_u64 *valueOut,
+                                     pp_u64 *sizeOut)
+{
+  pp_u8 header[64];
+  pp_u64 shoff;
+  pp_u32 shentsize, shnum, i;
+  pp_u8 *sections = 0;
+  pp_u8 *symbols = 0;
+  int found = 0, haveDyn = 0;
+  pp_u32 dynIndex = 0;
+  pp_u64 sectionBytes;
+
+  if (!pp_elf_read_at(0, header, sizeof(header))) return 0;
+  if (header[0] != 0x7f || header[1] != 'E' || header[2] != 'L' || header[3] != 'F')
+    return 0;
+  if (header[4] != 2 || header[5] != 1) return 0;
+  if (pp_rd16(header + 0x12) != 183) return 0;
+  shoff = pp_rd64(header + 0x28);
+  shentsize = pp_rd16(header + 0x3a);
+  shnum = pp_rd16(header + 0x3c);
+  if (shentsize < 64 || shnum == 0 || shnum > 256) return 0;
+  sectionBytes = (pp_u64)shnum * shentsize;
+  if (sectionBytes > (8UL << 20)) return 0;
+  sections = (pp_u8 *)malloc((unsigned long)sectionBytes);
+  if (!sections) return 0;
+  if (!pp_elf_read_at(shoff, sections, (unsigned long)sectionBytes)) goto done;
+  for (i = 0; i < shnum; i++){
+    pp_u8 *s = sections + (pp_u64)i * shentsize;
+    if (pp_rd32(s + 4) == 11 /* SHT_DYNSYM */){ dynIndex = i; haveDyn = 1; break; }
+  }
+  if (!haveDyn) goto done;
+  {
+    pp_u8 *dyn = sections + (pp_u64)dynIndex * shentsize;
+    pp_u64 symOff = pp_rd64(dyn + 24), symSize = pp_rd64(dyn + 32);
+    pp_u64 symEnt = pp_rd64(dyn + 56);
+    pp_u32 link = pp_rd32(dyn + 40);
+    pp_u64 strOff, strSize, off;
+    pp_u8 *strs;
+    if (link >= shnum || symSize == 0 || symSize > (8UL << 20)) goto done;
+    if (symEnt < 24) symEnt = 24;
+    {
+      pp_u8 *ss = sections + (pp_u64)link * shentsize;
+      if (pp_rd32(ss + 4) != 3 /* SHT_STRTAB */) goto done;
+      strOff = pp_rd64(ss + 24);
+      strSize = pp_rd64(ss + 32);
+    }
+    if (strSize == 0 || strSize > (8UL << 20)) goto done;
+    symbols = (pp_u8 *)malloc((unsigned long)symSize);
+    strs = (pp_u8 *)malloc((unsigned long)strSize);
+    if (!symbols || !strs){ if (symbols) free(symbols); if (strs) free(strs); goto done; }
+    if (!pp_elf_read_at(symOff, symbols, (unsigned long)symSize)
+        || !pp_elf_read_at(strOff, strs, (unsigned long)strSize)){
+      free(symbols); free(strs); goto done;
+    }
+    for (off = 0; off + 24 <= symSize; off += symEnt){
+      pp_u8 *e = symbols + off;
+      pp_u32 nameOff = pp_rd32(e);
+      pp_u16 shndx = pp_rd16(e + 6);
+      pp_u64 value = pp_rd64(e + 8);
+      pp_u64 size = pp_rd64(e + 16);
+      const char *name;
+      unsigned long maxLen, nameLen;
+      if (nameOff >= strSize || value == 0 || shndx == 0) continue;
+      name = (const char *)(strs + nameOff);
+      maxLen = (unsigned long)(strSize - nameOff);
+      nameLen = 0;
+      while (nameLen < maxLen && name[nameLen]) nameLen++;
+      if (nameLen == maxLen) continue;
+      if (!pp_buffer_contains(name, nameLen, needle)) continue;
+      if (valueOut) *valueOut = value;
+      if (sizeOut) *sizeOut = size;
+      found = 1;
+      break;
+    }
+    free(symbols); free(strs);
+  }
+done:
+  if (sections) free(sections);
+  return found;
+}
+
+static int pp_string_shape(pp_u64 vaddr, pp_found_string *out)
+{
+  const pp_u8 *p;
+  int i, len = -1;
+  if (!pp_vaddr_in_load(vaddr, 17, 0)) return 0;
+  p = (const pp_u8 *)((char *)g_base + vaddr);
+  for (i = 0; i < 16; i++){
+    pp_u8 c = p[i];
+    if (c == 0){ len = i; break; }
+    if (c < 0x21 || c > 0x7e) return 0;   /* printable ASCII (hex included) */
+  }
+  if (len < 0){
+    if (p[16] != 0) return 0;
+    len = 16;
+  }
+  if (len < 8 || len > 16) return 0;
+  out->vaddr = vaddr;
+  for (i = 0; i < 16; i++) out->bytes[i] = p[i];
+  return 1;
+}
+
+static int pp_is_adrp(pp_u32 insn)
+{
+  return (insn & 0x9f000000u) == 0x90000000u;
+}
+static pp_u64 pp_adrp_target(pp_u32 insn, pp_u64 runtimePc)
+{
+  pp_u64 immlo = (insn >> 29) & 3;
+  pp_u64 immhi = (insn >> 5) & 0x7ffff;
+  pp_u64 imm = (immhi << 2) | immlo;
+  if (imm & (1UL << 20)) imm |= ~((1UL << 21) - 1UL);
+  return (runtimePc & ~0xfffUL) + (imm << 12);
+}
+static int pp_is_add_imm64(pp_u32 insn)
+{
+  return (insn & 0xff800000u) == 0x91000000u;
+}
+static int pp_is_movz32(pp_u32 insn)
+{
+  return (insn & 0xff800000u) == 0x52800000u && (insn & 0x00600000u) == 0;
+}
+static int pp_decode_str(pp_u32 insn, int *is64, int *rt, int *rn, int *imm)
+{
+  int scale;
+  if ((insn & 0xffc00000u) == 0xf9000000u){ *is64 = 1; scale = 8; }
+  else if ((insn & 0xffc00000u) == 0xb9000000u){ *is64 = 0; scale = 4; }
+  else return 0;
+  *rt = insn & 0x1f;
+  *rn = (insn >> 5) & 0x1f;
+  *imm = (int)((insn >> 10) & 0xfff) * scale;
+  return 1;
+}
+static int pp_decode_ldr_rt(pp_u32 insn, int *rt)
+{
+  if ((insn & 0xffc00000u) == 0xf9400000u
+      || (insn & 0xffc00000u) == 0xb9400000u){
+    *rt = insn & 0x1f;
+    return 1;
+  }
+  return 0;
+}
+
+static void pp_site_patched_instruction(const pp_site *s, pp_u8 *out)
+{
+  if (s == &pp_sites[3] && pp_bytes_equal(s->original, pp_sites[3].original, 4)){
+    pp_bytes_copy(out, pp_instruction_patched, 4);
+    return;
+  }
+  {
+    pp_u32 insn = pp_rd32(s->original);
+    insn = (insn & ~(0xffffu << 5)) | ((pp_u32)PP_TARGET_LEN << 5);
+    pp_wr32(out, insn);
+  }
+}
+
+static void pp_resolve_sites(void)
+{
+  pp_u64 fnVaddr = 0, fnSize = 0, scannedVal = 0, scannedSize = 0;
+  pp_found_string found[PP_MAX_FOUND_STRINGS];
+  pp_ptr_store ptrStores[PP_MAX_PTR_STORES];
+  pp_imm_store immStores[PP_MAX_IMM_STORES];
+  int foundCount = 0, ptrStoreCount = 0, immStoreCount = 0;
+  int i, j, insnCount, candidateCount = 0;
+  pp_imm_store candidate;
+  pp_reg_state regs[31];
+
+  if (pp_sites_resolved) return;
+  pp_sites_resolved = 1;
+  pp_active_sites = pp_sites;
+  if (!g_base) return;
+
+  if (!pp_elf_prepare()){
+    pp_log("dynamic site discovery: cannot read the executable ELF header/loads -- using the static R8830L site table");
+    return;
+  }
+#if !defined(MIB3PPID_HOST)
+  {
+    void *sym = dlsym((void *)0, PP_SENDER_SYMBOL);
+    if (sym && (unsigned long)sym > (unsigned long)g_base){
+      pp_u64 off = (pp_u64)((unsigned long)sym - (unsigned long)g_base);
+      if (pp_vaddr_in_load(off, 4, 1)) fnVaddr = off;
+    }
+  }
+#endif
+  if (pp_elf_find_symbol_substr("SetProductPlanUUID", &scannedVal, &scannedSize)){
+    if (!fnVaddr) fnVaddr = scannedVal;
+    if (scannedVal == fnVaddr) fnSize = scannedSize;
+  }
+  if (!fnVaddr){
+    pp_log("dynamic site discovery: SetProductPlanUUID not found via dlsym or .dynsym -- using the static R8830L site table");
+    return;
+  }
+  if (!pp_vaddr_in_load(fnVaddr, 4, 1)){
+    pp_log("dynamic site discovery: sender symbol lies outside an executable load -- using the static R8830L site table");
+    return;
+  }
+  insnCount = (fnSize > 0 && fnSize <= 4096) ? (int)(fnSize / 4) : PP_MAX_FUNCTION_INSNS;
+  if (insnCount > PP_MAX_FUNCTION_INSNS) insnCount = PP_MAX_FUNCTION_INSNS;
+  if (insnCount < 8){
+    pp_log("dynamic site discovery: sender symbol size implausible -- using the static R8830L site table");
+    return;
+  }
+  for (i = 0; i < 31; i++){
+    regs[i].kind = 0; regs[i].value = 0; regs[i].insn_vaddr = 0;
+    regs[i].insn = 0; regs[i].immediate = 0;
+  }
+
+  for (i = 0; i < insnCount; i++){
+    pp_u64 pcVaddr = fnVaddr + (pp_u64)i * 4;
+    pp_u64 runtimePc;
+    pp_u32 insn;
+    int is64, rt, rn, imm;
+    if (!pp_vaddr_in_load(pcVaddr, 4, 1)) break;
+    runtimePc = (pp_u64)(unsigned long)g_base + pcVaddr;
+    insn = pp_rd32((const pp_u8 *)((char *)g_base + pcVaddr));
+
+    if (pp_is_adrp(insn)){
+      int rd = insn & 0x1f;
+      if (rd < 31){
+        regs[rd].kind = 1;
+        regs[rd].value = pp_adrp_target(insn, runtimePc);
+        regs[rd].insn_vaddr = pcVaddr;
+        regs[rd].insn = insn;
+        regs[rd].immediate = 0;
+      }
+      continue;
+    }
+    if (pp_is_add_imm64(insn)){
+      int rd = insn & 0x1f;
+      int src = (insn >> 5) & 0x1f;
+      pp_u64 addImm = (insn >> 10) & 0xfff;
+      if (insn & 0x00400000u) addImm <<= 12;
+      if (rd >= 31) continue;
+      if (src < 31 && (regs[src].kind == 1 || regs[src].kind == 2)){
+        regs[rd].kind = 2;
+        regs[rd].value = regs[src].value + addImm;
+        regs[rd].insn_vaddr = pcVaddr;
+        regs[rd].insn = insn;
+        regs[rd].immediate = 0;
+        {
+          pp_u64 targetVaddr = regs[rd].value - (pp_u64)(unsigned long)g_base;
+          pp_found_string candidateString;
+          if (pp_string_shape(targetVaddr, &candidateString)){
+            int seen = 0;
+            for (j = 0; j < foundCount; j++)
+              if (found[j].vaddr == candidateString.vaddr) seen = 1;
+            if (!seen && foundCount < PP_MAX_FOUND_STRINGS)
+              found[foundCount++] = candidateString;
+          }
+        }
+      } else {
+        regs[rd].kind = 0;
+      }
+      continue;
+    }
+    if (pp_is_movz32(insn)){
+      int rd = insn & 0x1f;
+      if (rd < 31){
+        regs[rd].kind = 3;
+        regs[rd].value = 0;
+        regs[rd].insn_vaddr = pcVaddr;
+        regs[rd].insn = insn;
+        regs[rd].immediate = (int)((insn >> 5) & 0xffff);
+      }
+      continue;
+    }
+    if (pp_decode_str(insn, &is64, &rt, &rn, &imm)){
+      if (rt < 31 && is64 && regs[rt].kind == 2 && ptrStoreCount < PP_MAX_PTR_STORES){
+        pp_u64 targetVaddr = regs[rt].value - (pp_u64)(unsigned long)g_base;
+        int idx = -1;
+        for (j = 0; j < foundCount; j++)
+          if (found[j].vaddr == targetVaddr) idx = j;
+        if (idx >= 0){
+          ptrStores[ptrStoreCount].base_reg = rn;
+          ptrStores[ptrStoreCount].field_offset = imm;
+          ptrStores[ptrStoreCount].string_index = idx;
+          ptrStoreCount++;
+        }
+      } else if (rt < 31 && !is64 && regs[rt].kind == 3
+                 && immStoreCount < PP_MAX_IMM_STORES){
+        immStores[immStoreCount].base_reg = rn;
+        immStores[immStoreCount].field_offset = imm;
+        immStores[immStoreCount].immediate = regs[rt].immediate;
+        immStores[immStoreCount].insn_vaddr = regs[rt].insn_vaddr;
+        immStores[immStoreCount].insn = regs[rt].insn;
+        immStoreCount++;
+      }
+      continue;
+    }
+    if ((insn & 0xff800000u) == 0xd2800000u){   /* movz xD: not a length value */
+      int rd = insn & 0x1f;
+      if (rd < 31) regs[rd].kind = 0;
+      continue;
+    }
+    if ((insn & 0xffe00000u) == 0xaa000000u){   /* mov xD, xM */
+      int rd = insn & 0x1f;
+      int src = (insn >> 16) & 0x1f;
+      if (rd < 31){
+        if (src < 31) regs[rd] = regs[src];
+        else regs[rd].kind = 0;
+      }
+      continue;
+    }
+    if (pp_decode_ldr_rt(insn, &rt)){
+      if (rt < 31) regs[rt].kind = 0;
+      continue;
+    }
+  }
+
+  {
+    int storedTotal = 0;
+    pp_found_string storedStrings[3];
+    for (j = 0; j < foundCount; j++){
+      int stored = 0;
+      for (i = 0; i < ptrStoreCount; i++)
+        if (ptrStores[i].string_index == j) stored = 1;
+      /* Only strings actually stored into the struct object are PPID
+       * candidates; other 8-16 char literals (log strings) are ignored. */
+      if (stored){
+        if (storedTotal < 3) storedStrings[storedTotal] = found[j];
+        storedTotal++;
+      }
+    }
+    if (storedTotal != 3){
+      char ln[160]; pp_buf b = { ln, (int)sizeof(ln), 0 };
+      ln[0] = 0;
+      ppb_s(&b, "dynamic site discovery: "); ppb_u(&b, (pp_u64)storedTotal);
+      ppb_s(&b, " stored PPID string candidates (expected 3) -- using the static R8830L site table");
+      pp_log(ln);
+      return;
+    }
+    for (i = 0; i < 3; i++) found[i] = storedStrings[i];
+    foundCount = 3;
+  }
+  for (i = 0; i < immStoreCount; i++){
+    int adjacent = 0;
+    if (immStores[i].immediate == PP_TARGET_LEN) continue;
+    if (immStores[i].immediate <= 0 || immStores[i].immediate > PP_TARGET_LEN) continue;
+    for (j = 0; j < ptrStoreCount; j++){
+      if (ptrStores[j].base_reg == immStores[i].base_reg
+          && ptrStores[j].field_offset == immStores[i].field_offset + 4){
+        adjacent = 1;
+        break;
+      }
+    }
+    if (adjacent){
+      candidate = immStores[i];
+      candidateCount++;
+    }
+  }
+  if (candidateCount != 1){
+    char ln[160]; pp_buf b = { ln, (int)sizeof(ln), 0 };
+    ln[0] = 0;
+    ppb_s(&b, "dynamic site discovery: "); ppb_u(&b, (pp_u64)candidateCount);
+    ppb_s(&b, " length-site candidates (expected 1) -- using the static R8830L site table");
+    pp_log(ln);
+    return;
+  }
+  /* sort the three strings by address so the site numbering matches the
+   * static table's ascending .rodata order */
+  for (i = 0; i < foundCount; i++)
+    for (j = i + 1; j < foundCount; j++)
+      if (found[j].vaddr < found[i].vaddr){
+        pp_found_string tmp = found[i]; found[i] = found[j]; found[j] = tmp;
+      }
+  for (i = 0; i < 3; i++){
+    pp_dynamic_sites[i].vaddr = found[i].vaddr;
+    pp_bytes_copy(pp_dynamic_sites[i].original, found[i].bytes, 16);
+    pp_dynamic_sites[i].length = 16;
+    pp_dynamic_sites[i].is_instruction = 0;
+  }
+  pp_dynamic_sites[3].vaddr = candidate.insn_vaddr;
+  pp_wr32(pp_dynamic_sites[3].original, candidate.insn);
+  pp_dynamic_sites[3].length = 4;
+  pp_dynamic_sites[3].is_instruction = 1;
+
+  /* no overlap between any two patch ranges */
+  for (i = 0; i < PP_SITE_COUNT; i++){
+    if (!pp_vaddr_in_load(pp_dynamic_sites[i].vaddr, pp_dynamic_sites[i].length,
+                          pp_dynamic_sites[i].is_instruction)) goto invalid;
+    for (j = i + 1; j < PP_SITE_COUNT; j++){
+      pp_u64 a0 = pp_dynamic_sites[i].vaddr, a1 = a0 + pp_dynamic_sites[i].length;
+      pp_u64 b0 = pp_dynamic_sites[j].vaddr, b1 = b0 + pp_dynamic_sites[j].length;
+      if (a0 < b1 && b0 < a1) goto invalid;
+    }
+  }
+  if ((pp_rd32(pp_dynamic_sites[3].original) & 0xff800000u) != 0x52800000u)
+    goto invalid;
+  if (((pp_rd32(pp_dynamic_sites[3].original) >> 5) & 0xffff) == PP_TARGET_LEN)
+    goto invalid;
+  {
+    char ln[160]; pp_buf b = { ln, (int)sizeof(ln), 0 };
+    ln[0] = 0;
+    ppb_s(&b, "dynamic site discovery: 3 strings + length insn @0x");
+    ppb_hex64(&b, pp_dynamic_sites[3].vaddr); ppb_s(&b, " (using dynamic sites)");
+    pp_log(ln);
+  }
+  pp_active_sites = pp_dynamic_sites;
+  return;
+invalid:
+  pp_log("dynamic site discovery: discovered sites failed bounds/overlap checks -- using the static R8830L site table");
+}
+
+/* ==========================================================================
  * the knob grammar.  Pure: bench-tested for every word.  The mode constants
  * live in mib3_shared.h because the control inbox and the bench judge the
  * same words.
@@ -340,6 +919,7 @@ int mib3_ppid_set_base(void *loadBase)
     ln[0] = 0;
     ppb_s(&b, "carplay load base 0x"); ppb_hex64(&b, (pp_u64)(unsigned long)loadBase);
     pp_log(ln); }
+  pp_resolve_sites();
   return 0;
 }
 
@@ -353,15 +933,16 @@ unsigned long mib3_ppid_transitions(void){ return (unsigned long)g_transitions; 
  * ========================================================================*/
 static const pp_u8 *pp_bytes_in_memory(int siteIndex)
 {
-  return (const pp_u8 *)((char *)g_base + pp_sites[siteIndex].vaddr);
+  return (const pp_u8 *)((char *)g_base + pp_active_sites[siteIndex].vaddr);
 }
 
 static void pp_expected_now(int siteIndex, pp_u8 *out)
 {
-  const pp_site *s = &pp_sites[siteIndex];
-  if (s->is_instruction)
-    pp_bytes_copy(out, g_applied[0] ? pp_instruction_patched : s->original, s->length);
-  else if (g_applied[0])
+  const pp_site *s = &pp_active_sites[siteIndex];
+  if (s->is_instruction){
+    if (g_applied[0]) pp_site_patched_instruction(s, out);
+    else pp_bytes_copy(out, s->original, s->length);
+  } else if (g_applied[0])
     pp_bytes_copy(out, (const pp_u8 *)g_applied, s->length);
   else
     pp_bytes_copy(out, s->original, s->length);
@@ -369,10 +950,11 @@ static void pp_expected_now(int siteIndex, pp_u8 *out)
 
 static void pp_desired(int siteIndex, const char *target, pp_u8 *out)
 {
-  const pp_site *s = &pp_sites[siteIndex];
-  if (s->is_instruction)
-    pp_bytes_copy(out, target ? pp_instruction_patched : s->original, s->length);
-  else if (target)
+  const pp_site *s = &pp_active_sites[siteIndex];
+  if (s->is_instruction){
+    if (target) pp_site_patched_instruction(s, out);
+    else pp_bytes_copy(out, s->original, s->length);
+  } else if (target)
     pp_bytes_copy(out, (const pp_u8 *)target, s->length);
   else
     pp_bytes_copy(out, s->original, s->length);
@@ -384,7 +966,7 @@ static int pp_memory_matches_desired(const char *target)
   for (i = 0; i < PP_SITE_COUNT; i++){
     pp_u8 desired[16];
     pp_desired(i, target, desired);
-    if (!pp_bytes_equal(pp_bytes_in_memory(i), desired, pp_sites[i].length)) return 0;
+    if (!pp_bytes_equal(pp_bytes_in_memory(i), desired, pp_active_sites[i].length)) return 0;
   }
   return 1;
 }
@@ -396,16 +978,16 @@ static int pp_verify_expected(void)
     pp_u8 expected[16];
     const pp_u8 *found = pp_bytes_in_memory(i);
     pp_expected_now(i, expected);
-    if (!pp_bytes_equal(found, expected, pp_sites[i].length)){
+    if (!pp_bytes_equal(found, expected, pp_active_sites[i].length)){
       char ln[224]; pp_buf b = { ln, (int)sizeof(ln), 0 };
       int k;
       ln[0] = 0;
       ppb_s(&b, "REFUSED site"); ppb_u(&b, (pp_u64)(i + 1));
-      ppb_s(&b, " @0x"); ppb_hex64(&b, pp_sites[i].vaddr);
+      ppb_s(&b, " @0x"); ppb_hex64(&b, pp_active_sites[i].vaddr);
       ppb_s(&b, ": expected ");
-      for (k = 0; k < pp_sites[i].length; k++) ppb_hex2(&b, expected[k]);
+      for (k = 0; k < pp_active_sites[i].length; k++) ppb_hex2(&b, expected[k]);
       ppb_s(&b, " found ");
-      for (k = 0; k < pp_sites[i].length; k++) ppb_hex2(&b, found[k]);
+      for (k = 0; k < pp_active_sites[i].length; k++) ppb_hex2(&b, found[k]);
       ppb_s(&b, " -- nothing written (wrong train or changed binary?)");
       pp_log(ln);
       return PP_ERR_CONTENT;
@@ -434,7 +1016,7 @@ int mib3_ppid_verify_stock(void)
  * ========================================================================*/
 static void *pp_page_of(int siteIndex)
 {
-  pp_u64 address = (pp_u64)(unsigned long)g_base + pp_sites[siteIndex].vaddr;
+  pp_u64 address = (pp_u64)(unsigned long)g_base + pp_active_sites[siteIndex].vaddr;
   return (void *)(address & ~(g_page_size - 1));
 }
 
@@ -446,7 +1028,7 @@ static int pp_page_is_text(void *page)
 {
   int i;
   for (i = 0; i < PP_SITE_COUNT; i++)
-    if (pp_sites[i].is_instruction && pp_page_of(i) == page) return 1;
+    if (pp_active_sites[i].is_instruction && pp_page_of(i) == page) return 1;
   return 0;
 }
 
@@ -520,19 +1102,19 @@ static int pp_write(const char *target /* NULL -> restore the originals */)
     pp_u8 desired[16];
     const pp_u8 *where = pp_bytes_in_memory(i);
     pp_desired(i, target, desired);
-    pp_bytes_copy((pp_u8 *)where, desired, pp_sites[i].length);
+    pp_bytes_copy((pp_u8 *)where, desired, pp_active_sites[i].length);
     { char ln[160]; pp_buf b = { ln, (int)sizeof(ln), 0 };
       int k;
       ln[0] = 0;
       ppb_s(&b, target ? "patched site" : "restored site");
       ppb_u(&b, (pp_u64)(i + 1));
-      ppb_s(&b, " @0x"); ppb_hex64(&b, pp_sites[i].vaddr);
+      ppb_s(&b, " @0x"); ppb_hex64(&b, pp_active_sites[i].vaddr);
       ppb_s(&b, ": ");
-      if (pp_sites[i].is_instruction){
+      if (pp_active_sites[i].is_instruction){
         ppb_s(&b, target ? "movz w2,#0xc (len 12) -> movz w2,#0x10 (len 16)"
                          : "movz w2,#0x10 -> movz w2,#0xc (len 12)");
       } else {
-        for (k = 0; k < pp_sites[i].length; k++) ppb_hex2(&b, desired[k]);
+        for (k = 0; k < pp_active_sites[i].length; k++) ppb_hex2(&b, desired[k]);
       }
       pp_log(ln); }
   }
@@ -540,9 +1122,9 @@ static int pp_write(const char *target /* NULL -> restore the originals */)
   /* AArch64 needs the instruction cache flushed after self-modifying code,
    * after the write and after the revert alike. */
   for (i = 0; i < PP_SITE_COUNT; i++){
-    if (!pp_sites[i].is_instruction) continue;
-    pp_flush_instruction_cache((char *)g_base + pp_sites[i].vaddr,
-                               (unsigned long)pp_sites[i].length);
+    if (!pp_active_sites[i].is_instruction) continue;
+    pp_flush_instruction_cache((char *)g_base + pp_active_sites[i].vaddr,
+                               (unsigned long)pp_active_sites[i].length);
   }
 
   /* the pages go back to exactly what their segment carries -- the caller

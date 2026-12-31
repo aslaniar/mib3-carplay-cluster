@@ -132,6 +132,16 @@ extern cachedKeyStrings              keys;
 
 /* ---- symbol resolution & helpers ----------------------------------------- */
 void *lookup_symbol(const char *symbolName);
+/* Fallback for a build whose C++ export names moved: parse /proc/self/maps,
+ * map each file-backed ELF64 (preferring one whose path contains
+ * preferredPathPart), walk its .dynsym/.dynstr and return load_base + st_value
+ * for the first symbol containing both substrings.  Fills matchedNameOut with
+ * the raw symbol name; returns 0 when nothing matches. */
+void *shim_lookup_symbol_substrings(const char *preferredPathPart,
+                                    const char *substringA,
+                                    const char *substringB,
+                                    char *matchedNameOut,
+                                    unsigned long matchedNameCap);
 void  resolve_all_symbols(void);
 int   runtime_is_ready(void);
 void  shim_ensure_ppid(void);
