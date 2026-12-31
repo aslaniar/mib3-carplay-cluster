@@ -46,7 +46,7 @@ md5of() { if command -v md5sum >/dev/null 2>&1; then md5sum "$1" | awk '{print $
 # appear on guidance start; 8 records dropped, none leaked, no frames lost),
 # the PPID half is desk-proven (tests/run_ppid.sh) and awaits its first car
 # run.  The pre-gate build dc723befb0cd4c636ca2aa2a8f2c3743 is the fallback.
-SHIM_WANT=f9eece53c02ded778490d17e227ac137
+SHIM_WANT=fcffc6980e045e90886a69850e435f84
 SENDER_WANT=6a8e31412055509ca544847240d9bbac
 WHEEL_WANT=9dab52a49e8a757b7dda7720c3ad9ea9
 

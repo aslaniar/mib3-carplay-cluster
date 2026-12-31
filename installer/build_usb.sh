@@ -40,7 +40,7 @@ fi
   || { echo "ERROR: pass --carrier <dir> containing LG-signed Meta/ and Data/" >&2; exit 1; }
 
 # Pinned field-verified builds
-SHIM_PIN=f9eece53c02ded778490d17e227ac137
+SHIM_PIN=fcffc6980e045e90886a69850e435f84
 SENDER_PIN=6a8e31412055509ca544847240d9bbac
 WHEEL_PIN=9dab52a49e8a757b7dda7720c3ad9ea9
 CPS_JAR=cps-agent-202612291945.jar
