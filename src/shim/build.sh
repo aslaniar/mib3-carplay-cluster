@@ -40,7 +40,7 @@ echo "built $BIN/mib3shim.so ($(wc -c < "$BIN/mib3shim.so") bytes)"
 ABI_REPO="$REPO"; . "$REPO/tools/abi_check.sh"
 abi_check "$BIN/mib3shim.so" libc.so.6 libdl.so.2
 
-for _s in AirPlayInfoArrayAddScreenDisplay AirPlayReceiverSessionSetup AirPlayCopyServerInfo AirPlayReceiverSessionSetDelegate; do
+for _s in AirPlayInfoArrayAddScreenDisplay AirPlayReceiverSessionSetup AirPlayCopyServerInfo AirPlayReceiverSessionSetDelegate AirPlayReceiverSessionSetNightMode; do
   $READELF --dyn-syms "$BIN/mib3shim.so" | grep -q "GLOBAL.* $_s\$" || { echo "MISSING SEAM: $_s"; exit 1; }
 done
 echo "exported seams: ok"

@@ -33,6 +33,8 @@ int   AirPlayReceiverSessionSetup(void *session,
                                   void **responseDictionaryOut,
                                   int fourthArgument);
 void  AirPlayReceiverSessionSetDelegate(void *session, void *delegateTable);
+int   AirPlayReceiverSessionSetNightMode(void *session, int night,
+                                         void *completion, void *context);
 
 /* ---- base scalar types --------------------------------------------------- */
 typedef unsigned char  byte;

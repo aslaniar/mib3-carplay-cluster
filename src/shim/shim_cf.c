@@ -44,6 +44,7 @@ void                         *the_real_add_screen_display;
 void                         *the_real_session_setup;
 void                         *the_real_session_set_delegate;
 void                         *the_real_copy_server_info;
+void                         *the_real_session_set_night_mode;
 
 cachedKeyStrings              keys;
 
@@ -111,6 +112,7 @@ void resolve_all_symbols(void)
     the_real_session_setup        = lookup_symbol("AirPlayReceiverSessionSetup");
     the_real_session_set_delegate = lookup_symbol("AirPlayReceiverSessionSetDelegate");
     the_real_copy_server_info     = lookup_symbol("AirPlayCopyServerInfo");
+    the_real_session_set_night_mode = lookup_symbol("AirPlayReceiverSessionSetNightMode");
 }
 
 int shim_spawn_detached(void *(*entry)(void *), void *argument)

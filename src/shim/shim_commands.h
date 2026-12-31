@@ -23,6 +23,7 @@ void shim_commands_drain_ack_logs(void);
 /* High-level CarPlay commands */
 void command_show_scene(void *session, const char *reason);
 void command_request_keyframe(void *session, const char *reason);
+void command_note_night_mode(int night);
 void command_set_night_mode(void *session);
 void command_switch_view_area(void *session, int areaIndex, const char *reason);
 void command_zoom(void *session, int zoomingIn);

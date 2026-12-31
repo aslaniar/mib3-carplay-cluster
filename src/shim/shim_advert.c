@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ============================================================================
  * shim_advert.c -- cluster geometry, view-area classifier & builder,
- *                  Seam 1 (AirPlayInfoArrayAddScreenDisplay), and
- *                  Seam 3 (AirPlayCopyServerInfo).
+ *                  Seam 1 (AirPlayInfoArrayAddScreenDisplay),
+ *                  Seam 3 (AirPlayCopyServerInfo), and
+ *                  Seam 5 (AirPlayReceiverSessionSetNightMode).
  * ==========================================================================*/
 #include "shim_advert.h"
 #include "shim_cf.h"
+#include "shim_commands.h"
 #include "shim_config.h"
 #include "shim_log.h"
 
@@ -845,4 +847,24 @@ void *AirPlayCopyServerInfo(void *server, void *unusedSecondArgument, void *erro
     }
 
     return infoDictionary;
+}
+
+/* ---- Seam 5: AirPlayReceiverSessionSetNightMode --------------------------
+ * The car's day/night flip arrives here from libCarPlayAppFramework (dio).
+ * Forward the stock call for the main display, remember the value for the
+ * stream-start replay, then mirror it to the cluster display, which advertises
+ * its own nightMode and so is skipped by the UUID-less stock update. */
+int AirPlayReceiverSessionSetNightMode(void *session, int night,
+                                       void *completion, void *context)
+{
+    int result = -1;
+
+    resolve_all_symbols();
+    command_note_night_mode(night);
+    if (the_real_session_set_night_mode)
+        result = ((int (*)(void *, int, void *, void *))the_real_session_set_night_mode)(
+                      session, night, completion, context);
+    log_number("night-mode", "dio update (1=night)", (word64)(night ? 1 : 0), 0);
+    if (session) command_set_night_mode(session);
+    return result;
 }

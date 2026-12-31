@@ -43,6 +43,7 @@ WALL = getattr(os, "WALL", 0x40000000)
 SEAMS = (
     ("AirPlayInfoArrayAddScreenDisplay", "libAirPlay.so", "libCarPlayAppFramework.so"),
     ("AirPlayReceiverSessionSetDelegate", "libAirPlay.so", "libCarPlayAppFramework.so"),
+    ("AirPlayReceiverSessionSetNightMode", "libAirPlay.so", "libCarPlayAppFramework.so"),
     ("AirPlayReceiverSessionSetup",     "libAirPlay.so", "libAirPlay.so"),
     ("AirPlayCopyServerInfo",           "libAirPlay.so", "libAirPlay.so"),
 )

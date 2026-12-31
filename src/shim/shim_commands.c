@@ -37,6 +37,7 @@ static volatile long refusedCommandCount = 0;
 static volatile long staleAnswerCount = 0;
 static volatile long keyframeAckCount = 0;
 static unsigned long periodicKeyframeSentCount = 0;
+static volatile int live_night_mode = -1;   /* -1 = unknown until reported */
 
 /* Lock-free SPSC-ish ring written by command_acknowledged (libAirPlay HTTP
  * thread, ZERO file I/O) and drained on the receiver thread. */
@@ -275,6 +276,11 @@ void command_request_keyframe(void *session, const char *reason)
     }
 }
 
+void command_note_night_mode(int night)
+{
+    live_night_mode = night ? 1 : 0;
+}
+
 /* BUG #1 FIX: read MIB3_SHIM_NIGHT from our config store instead of passing
  * current_command_session (an AirPlayReceiverSessionPrivate*) into
  * dictionary_read_integer() as if it were a CFDictionary! */
@@ -285,15 +291,17 @@ void command_set_night_mode(void *session)
     char nightSetting[32];
     int nightModeValue;
 
-    /* nothing is sent unless the debug override exists: the phone decides */
     if (!shim_config_flag("MIB3_SHIM_CMDS", 1) || !session) return;
-    if (!shim_config_get("MIB3_SHIM_NIGHT", nightSetting, sizeof(nightSetting))
-        || !nightSetting[0])
-        return;
+    if (shim_config_get("MIB3_SHIM_NIGHT", nightSetting, sizeof(nightSetting))
+        && nightSetting[0]) {
+        nightModeValue = shim_config_flag("MIB3_SHIM_NIGHT", 0);
+    } else {
+        nightModeValue = live_night_mode;
+        if (nightModeValue < 0) return;
+    }
     shim_advert_get_display_id(displayId, sizeof(displayId));
     if (!displayId[0]) return;
 
-    nightModeValue = shim_config_flag("MIB3_SHIM_NIGHT", 0);
     parameters = make_parameters_with_display_identifier();
     if (!parameters) return;
     dictionary_put_integer(parameters, "nightMode", nightModeValue ? 1 : 0);

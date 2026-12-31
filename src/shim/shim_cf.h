@@ -126,6 +126,7 @@ extern void                         *the_real_add_screen_display;
 extern void                         *the_real_session_setup;
 extern void                         *the_real_session_set_delegate;
 extern void                         *the_real_copy_server_info;
+extern void                         *the_real_session_set_night_mode;
 
 extern cachedKeyStrings              keys;
 
