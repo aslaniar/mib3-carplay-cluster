@@ -72,7 +72,6 @@ done
 # on the desk (harness/run_delivery.sh).  On the unit they are discovered.
 RSI="${MIB3_DLV_RSI:-127.0.0.1}"
 DMP="${MIB3_DLV_DMP:-}"           # displaymanagement (discovered if unset)
-MRP="${MIB3_DLV_MRP:-}"           # maprenderer (discovered if unset)
 LOGPORT="${MIB3_DLV_LOGPORT:-54321}"  # trace-daemon merged log (DIAGNOSTICS only)
 SPNAME=navi-kombi-streamparameters
 NAVNAME=navi-kombi-renderingsurface
@@ -127,12 +126,11 @@ bc() { printf '[%s] %s\n' "$(date -u +%Y%m%dT%H%M%SZ)" "$*" >> "$BCF" 2>/dev/nul
        printf '[bc] %s\n' "$*"; }
 say() { printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 
-if [ -z "$DMP" ]; then DMP=$(mib3_dmp_port 2>/dev/null) || DMP=""; fi
+if [ -z "$DMP" ]; then DMP=$(mib3_dmp_port) || DMP=""; fi
 if [ -z "$DMP" ]; then
   say "FAIL: displaymanagement RSI endpoint not found (set MIB3_DLV_DMP to override)"
   exit 1
 fi
-if [ -z "$MRP" ]; then MRP=$(mib3_mrp_port 2>/dev/null) || MRP=""; fi
 
 # ---------------------------------------------------------------------------
 # TIME, and the SUB-SECOND WAIT.
@@ -1207,6 +1205,33 @@ hand_back_to_nav_rollback() {
 }
 
 
+# Re-assert the Path B park while we already own the cluster UDP source port.
+# The nav engine is documented to re-create its renderingSurface element during
+# a session (steering-wheel zoom is the common trigger).  We already hold the
+# source port, so deleting the element needs no port wait; the caller just
+# needs the element gone so MS-S cannot attach a competing stream.
+handover_repark() {
+  R="$(uris)"; NAVU="$(uri_of "$R" $NAVNAME)"
+  if [ -z "$NAVU" ]; then
+    say "HANDOVER REPARK: nav element absent"
+    return 0
+  fi
+  bc "handover:repark $NAVU"
+  say "REPARK: nav element appeared while active -- deleting $NAVU"
+  h DELETE "http://$RSI:$DMP$NAVU" >/dev/null; echo
+  _i=0
+  while [ "$_i" -lt 10 ]; do
+    R="$(uris)"
+    if [ -z "$(uri_of "$R" $NAVNAME)" ]; then
+      say "HANDOVER REPARK OK: nav element removed"
+      return 0
+    fi
+    nap 0.1; _i=$((_i+1))
+  done
+  say "HANDOVER REPARK FAIL: nav element still present"
+  return 1
+}
+
 # ----------------------------------------------------------------------------
 # handover back [secs] -- THE DOWN DIRECTION: put the cluster back on the car's own
 # map (ivi 33).  Used by transition_ctl.sh's SHUTDOWN/FALLBACK path.
@@ -1386,6 +1411,7 @@ do_handover() {
     arm)    handover_arm;    _rc=$?; rsi_report; return $_rc ;;
     back)   handover_back "${_to:-20}"; return $? ;;
     switch) handover_switch "${_to:-}"; return $? ;;
+    repark) handover_repark; _rc=$?; rsi_report; return $_rc ;;
   esac
   handover_check || return 1
   handover_park  || { say "STOP: park not observed -- not attaching (run again when the kernel says udp/$SPORT is free)"; return 1; }

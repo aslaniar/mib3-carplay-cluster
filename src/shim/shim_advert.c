@@ -865,6 +865,7 @@ int AirPlayReceiverSessionSetNightMode(void *session, int night,
         result = ((int (*)(void *, int, void *, void *))the_real_session_set_night_mode)(
                       session, night, completion, context);
     log_number("night-mode", "dio update (1=night)", (word64)(night ? 1 : 0), 0);
-    if (session) command_set_night_mode(session);
+    /* The cluster command is queued for the receiver thread; never send
+     * synchronously from the framework seam callback. */
     return result;
 }

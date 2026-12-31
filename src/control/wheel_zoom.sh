@@ -15,7 +15,7 @@ KIT="${MIB3_KIT:-/tmp/kit}"
 WHEEL="$KIT/mib3wheel"
 STICK="${MIB3_DLV_STICK:-/dev/shm}"
 LOG="$STICK/wheel.log"
-PIDFILE="/dev/shm/wheel.pid"
+PIDFILE="${MIB3_WHEEL_PIDFILE:-/dev/shm/wheel.pid}"
 SOCK="${MIB3_SHIM_ZOOM_SOCK:-/dev/shm/mib3zoom.sock}"
 SHIMLOG="${MIB3_SHIM_LOG:-/tmp/mib3shim.log}"
 PORT="${MIB3_MR_PORT:-${MIB3_DLV_MRP:-}}"
@@ -30,7 +30,11 @@ say_log(){ say "$*"; printf '[wheel] %s\n' "$*" >>"$LOG" 2>/dev/null || true; }
 
 ensure_port(){
   [ -n "${PORT:-}" ] && return 0
-  PORT=$(mib3_mrp_port 2>/dev/null) || PORT=""
+  if ! command -v mib3_mrp_port >/dev/null 2>&1; then
+    say_log "[!] mib3_env.sh not loaded -- maprenderer RSI discovery unavailable"
+    return 1
+  fi
+  PORT=$(mib3_mrp_port) || PORT=""
   if [ -z "$PORT" ]; then
     say_log "[!] maprenderer RSI endpoint not found (set MIB3_MR_PORT to override) -- refusing"
     return 1
@@ -100,6 +104,7 @@ start(){
   done
   if kill -0 "$_wp" 2>/dev/null; then
     say "running (pid $_wp)"
+    return 0
   else
     say "[!] it died immediately; log:"; sed -n 1,20p "$LOG" 2>/dev/null | sed 's/^/    /'
     rm -f "$PIDFILE"

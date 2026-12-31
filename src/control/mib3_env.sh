@@ -1,7 +1,13 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
+# ============================================================================
 # mib3_env.sh -- shared runtime discovery + shim-config writer (source with `.`).
-# Busybox ash compatible; read-only discovery (/proc, RSI HTTP). Env overrides win.
+# Busybox ash compatible; read-only discovery; env overrides win.
+#
+# Discovery itself lives in mib3_host.py (validated against each service's
+# own response).  This file only provides the shell-facing wrappers plus the
+# shared config/state helpers.
+# ============================================================================
 
 mib3__warn() {
   _mib3_w="[mib3_env] $*"
@@ -9,86 +15,97 @@ mib3__warn() {
   printf '%s\n' "$_mib3_w" >&2
 }
 
-# ---- /proc TCP listeners + process discovery -------------------------------
-mib3__pids_matching() {   # <extended-regex, case-insensitive> -> pids
-  [ -d /proc ] || return 0
-  for _mib3_d in /proc/[0-9]*; do
-    [ -r "$_mib3_d/cmdline" ] || continue
-    _mib3_c=$(tr '\0' ' ' <"$_mib3_d/cmdline" 2>/dev/null) || continue
-    [ -n "$_mib3_c" ] || continue
-    _mib3_base=${_mib3_c%% *}; _mib3_base=${_mib3_base##*/}
-    if printf '%s\n' "$_mib3_base" | grep -E -i -q -- "$1" 2>/dev/null; then
-      printf '%s\n' "${_mib3_d#/proc/}"; continue
-    fi
-    # Never match a JVM/shell by its arguments: java carries properties like
-    # -Dde.vw.mib.displaymanagement.highprio that are not the service process.
-    case "$_mib3_base" in
-      java|python|python2|python3|sh|ash|bash|busybox) continue ;;
-    esac
-    printf '%s\n' "$_mib3_c" | grep -E -i -q -- "$1" 2>/dev/null \
-      && printf '%s\n' "${_mib3_d#/proc/}"
+# ---- discovery helper invocation -------------------------------------------
+mib3__host_script() {
+  if [ -n "${MIB3_HOST_PY:-}" ] && [ -f "$MIB3_HOST_PY" ]; then
+    printf '%s\n' "$MIB3_HOST_PY"
+    return 0
+  fi
+  for _mib3_c in "$(dirname "$0" 2>/dev/null)/mib3_host.py" \
+                 /tmp/kit/mib3_host.py \
+                 /tmp/kit/hmilive/mib3_host.py \
+                 /dev/shm/hmilive/mib3_host.py \
+                 /data/mib3carplay/kit/mib3_host.py \
+                 "$PWD/src/control/mib3_host.py"; do
+    [ -n "$_mib3_c" ] && [ -f "$_mib3_c" ] && { printf '%s\n' "$_mib3_c"; return 0; }
   done
-}
-
-mib3__ports_of_pids() {   # <pids...> -> decimal listening TCP ports
-  _mib3_inodes=""
-  for _mib3_p in "$@"; do
-    [ -d "/proc/$_mib3_p/fd" ] && _mib3_inodes="${_mib3_inodes}
-$(ls -l "/proc/$_mib3_p/fd" 2>/dev/null | sed -n 's/.*socket:\[\([0-9][0-9]*\)\].*/\1/p')"
-  done
-  [ -n "$_mib3_inodes" ] || return 0
-  for _mib3_f in /proc/net/tcp /proc/net/tcp6; do
-    [ -r "$_mib3_f" ] || continue
-    awk 'NR>1 && $4=="0A" { n=split($2,a,":"); if (n==2) print a[n], $10 }' "$_mib3_f" 2>/dev/null \
-      | while read -r _mib3_hp _mib3_ino; do
-          [ -n "$_mib3_hp" ] && [ -n "$_mib3_ino" ] || continue
-          printf '%s\n' "$_mib3_inodes" | grep -qx "$_mib3_ino" 2>/dev/null \
-            && printf '%d\n' "$((0x$_mib3_hp))"
-        done
-  done | sort -n | uniq
-}
-
-mib3_discover_rsi_port() {   # <service> <probe-path> <process-regex> -> port
-  _mib3_probe_path=$2
-  _mib3_pids=$(mib3__pids_matching "$3")
-  [ -n "$_mib3_pids" ] || { mib3__warn "$1: no process matching /$3/ under /proc"; return 1; }
-  # shellcheck disable=SC2086
-  _mib3_ports=$(mib3__ports_of_pids $_mib3_pids)
-  [ -n "$_mib3_ports" ] || { mib3__warn "$1: process(es) $_mib3_pids hold no listening TCP port"; return 1; }
-  for _mib3_p in $_mib3_ports; do
-    # A valid RSI reply is JSON even when its resource list is empty
-    # ({"data":[],"status":"ok"}); --fail rejects 404/500 error pages.
-    _mib3_resp=$(curl -fsS --max-time 2 "http://127.0.0.1:${_mib3_p}${_mib3_probe_path}" 2>/dev/null || true)
-    case "$_mib3_resp" in *'"data"'*|*'"status"'*) printf '%s\n' "$_mib3_p"; return 0 ;; esac
-  done
-  mib3__warn "$1: candidate port(s) [$_mib3_ports] from pid(s) $_mib3_pids did not answer $_mib3_probe_path"
   return 1
 }
 
+mib3__python() {
+  for _mib3_p in "${MIB3_PYTHON:-}" /usr/bin/python python3 python; do
+    [ -n "$_mib3_p" ] || continue
+    if command -v "$_mib3_p" >/dev/null 2>&1; then
+      printf '%s\n' "$_mib3_p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+mib3__host() {
+  _mib3_hs=$(mib3__host_script) || {
+    mib3__warn "mib3_host.py helper not found"
+    return 1
+  }
+  _mib3_py=$(mib3__python) || {
+    mib3__warn "no python interpreter for mib3_host.py"
+    return 1
+  }
+  MIB3_PROC_ROOT="${MIB3_PROC_ROOT:-/proc}" \
+  MIB3_RSI_HOST="${MIB3_DLV_RSI:-127.0.0.1}" \
+  MIB3_DISCOVERY_LOG="${MIB3_DISCOVERY_LOG:-${MIB3_ENV_LOG:-}}" \
+  MIB3_HOST_TIMEOUT="${MIB3_HOST_TIMEOUT:-1.0}" \
+  "$_mib3_py" "$_mib3_hs" "$@"
+}
+
+# ---- service ports ---------------------------------------------------------
 mib3_dmp_port() {   # displaymanagement RSI
-  [ -n "${MIB3_DLV_DMP:-}" ] && { printf '%s\n' "$MIB3_DLV_DMP"; return 0; }
-  mib3_discover_rsi_port displaymanagement /displaymanagement/displays \
-    'mcu[-_]?interpreter|display[-_]?management|display[-_]?manager|display[-_]?mgmt|mcu[-_]?display'
+  if [ -n "${MIB3_DLV_DMP:-}" ]; then
+    printf '%s\n' "$MIB3_DLV_DMP"
+    return 0
+  fi
+  _mib3_dmp=$(mib3__host rsi-port displaymanagement) || return 1
+  case "$_mib3_dmp" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "$_mib3_dmp"
 }
 
 mib3_mrp_port() {   # maprenderer RSI
-  [ -n "${MIB3_DLV_MRP:-}" ] && { printf '%s\n' "$MIB3_DLV_MRP"; return 0; }
-  [ -n "${MIB3_MR_PORT:-}" ] && { printf '%s\n' "$MIB3_MR_PORT"; return 0; }
-  mib3_discover_rsi_port maprenderer /maprenderer/renderers \
-    'map[-_]?renderer|tsd\.nav\.mainapp|navi[-_]?engine|navi\.mainapp'
+  if [ -n "${MIB3_MR_PORT:-}" ]; then
+    printf '%s\n' "$MIB3_MR_PORT"
+    return 0
+  fi
+  if [ -n "${MIB3_DLV_MRP:-}" ]; then
+    printf '%s\n' "$MIB3_DLV_MRP"
+    return 0
+  fi
+  _mib3_mrp=$(mib3__host rsi-port maprenderer) || return 1
+  case "$_mib3_mrp" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "$_mib3_mrp"
 }
 
 # ---- multi-screen-server process discovery ---------------------------------
+mib3__mss_name_override() {
+  printf '%s\n' "${MIB3_DLV_MSS_NAME:-${MIB3_MSS_NAME:-${PATHB_MSS_NAME:-}}}"
+}
+
 mib3_mss_pids() {
-  [ -n "${PATHB_MSS_PID:-}" ] && { printf '%s\n' "$PATHB_MSS_PID"; return 0; }
-  [ -n "${MIB3_MSS_PID:-}" ] && { printf '%s\n' "$MIB3_MSS_PID"; return 0; }
-  _mib3_name="${MIB3_DLV_MSS_NAME:-${MIB3_MSS_NAME:-${PATHB_MSS_NAME:-}}}"
-  if [ -n "$_mib3_name" ]; then mib3__pids_matching "$_mib3_name"; return 0; fi
-  mib3__pids_matching 'multi[-_]screen([-_]server)?'
+  if [ -n "${PATHB_MSS_PID:-}" ]; then printf '%s\n' "$PATHB_MSS_PID"; return 0; fi
+  if [ -n "${MIB3_MSS_PID:-}" ]; then printf '%s\n' "$MIB3_MSS_PID"; return 0; fi
+  _mib3_name=$(mib3__mss_name_override)
+  if [ -n "$_mib3_name" ]; then
+    mib3__host mss-pids --name "$_mib3_name"
+  else
+    mib3__host mss-pids
+  fi
 }
 
 mib3_mss_name() {
-  _mib3_name="${MIB3_DLV_MSS_NAME:-${MIB3_MSS_NAME:-${PATHB_MSS_NAME:-}}}"
+  _mib3_name=$(mib3__mss_name_override)
   [ -n "$_mib3_name" ] && { printf '%s\n' "$_mib3_name"; return 0; }
   _mib3_p=$(mib3_mss_pids | head -n 1)
   [ -n "${_mib3_p:-}" ] || return 1
@@ -98,25 +115,25 @@ mib3_mss_name() {
   [ -n "$_mib3_base" ] && printf '%s\n' "$_mib3_base"
 }
 
+mib3_mss_port() {   # UDP source port of multi-screen-server
+  _mib3_mpid="${PATHB_MSS_PID:-${MIB3_MSS_PID:-}}"
+  _mib3_mname=$(mib3__mss_name_override)
+  if [ -n "$_mib3_mpid" ]; then
+    mib3__host mss-port --pid "$_mib3_mpid"
+  elif [ -n "$_mib3_mname" ]; then
+    mib3__host mss-port --name "$_mib3_mname"
+  else
+    mib3__host mss-port
+  fi
+}
+
 # ---- cluster transport: RSI streamParameters + IPv6 route interface --------
 mib3_stream_transport() {   # sets MIB3_TR_GROUP / MIB3_TR_PORT
   _mib3_dmp=$(mib3_dmp_port) || return 1
-  _mib3_json=$(curl -sS --max-time 2 \
-    "http://${MIB3_DLV_RSI:-127.0.0.1}:${_mib3_dmp}/displaymanagement/streamParameters" 2>/dev/null || true)
-  [ -n "$_mib3_json" ] || return 1
-  _mib3_gp=$(printf '%s' "$_mib3_json" | awk '
-  { n=split($0,parts,"},"); first=""
-    for (i=1;i<=n;i++) { p=parts[i]; ip=""; port=""
-      if (match(p,/"ip"[[:space:]]*:[[:space:]]*"[^"]*"/)) { s=substr(p,RSTART,RLENGTH); sub(/^[^:]*:[[:space:]]*"/,"",s); sub(/"$/,"",s); ip=s }
-      if (match(p,/"port"[[:space:]]*:[[:space:]]*[0-9]+/)) { s=substr(p,RSTART,RLENGTH); sub(/.*:/,"",s); gsub(/[^0-9]/,"",s); port=s }
-      if (ip==""||port=="") continue
-      if (first=="") first=ip " " port
-      if (p ~ /"name"[[:space:]]*:[[:space:]]*"navi-kombi-streamparameters"/) { print ip, port; exit }
-    }
-    if (first!="") print first }')
-  [ -n "$_mib3_gp" ] || return 1
-  MIB3_TR_GROUP=${_mib3_gp% *}; MIB3_TR_PORT=${_mib3_gp#* }
+  _mib3_gp=$(mib3__host transport --dmp "$_mib3_dmp") || return 1
+  MIB3_TR_GROUP=${_mib3_gp%% *}; MIB3_TR_PORT=${_mib3_gp#* }
   case "$MIB3_TR_PORT" in ''|*[!0-9]*) return 1 ;; esac
+  [ -n "$MIB3_TR_GROUP" ] && [ "$MIB3_TR_GROUP" != "$_mib3_gp" ]
 }
 
 mib3__iface_from_proc_route() {   # <group-ipv6> -> interface from /proc/net/ipv6_route
@@ -191,7 +208,7 @@ mib3_norm_enabled() { case "${1:-}" in off) echo off ;; *) echo on ;; esac; }
 mib3_norm_eta()     { case "${1:-}" in on)  echo on  ;; *) echo off ;; esac; }
 mib3_norm_mode() {
   case "${1:-}" in minimal) echo center ;; full) echo left ;;
-    center|left|right|off) echo "${1:-}" ;; *) echo off ;; esac
+    center|left|right|off) echo "${1:-}" ;; *) echo off ;; esac;
 }
 mib3_mode_vi() { case "$(mib3_norm_mode "${1:-}")" in center) echo 1;; left) echo 3;; right) echo 5;; *) echo 2;; esac; }
 mib3_mode_url() {
@@ -232,26 +249,11 @@ mib3_cfg_dims() {   # sets MIB3_CFG_W / MIB3_CFG_H from existing cfg (1280x480 f
 mib3_detect_cluster_dims() {   # sets MIB3_CLUSTER_W / MIB3_CLUSTER_H
   MIB3_CLUSTER_W=1280; MIB3_CLUSTER_H=480
   _mib3_dmp=$(mib3_dmp_port) || return 0
-  for _mib3_ep in renderingSurfaces displays; do
-    _mib3_json=$(curl -sS --max-time 2 \
-      "http://${MIB3_DLV_RSI:-127.0.0.1}:${_mib3_dmp}/displaymanagement/${_mib3_ep}" 2>/dev/null || true)
-    [ -n "$_mib3_json" ] || continue
-    _mib3_wh=$(printf '%s' "$_mib3_json" | awk '
-    { n=split($0,parts,"},")
-      for (i=1;i<=n;i++) { p=parts[i]
-        if (p ~ /"name"[[:space:]]*:[[:space:]]*"navi-kombi-(renderingsurface|display)"/) {
-          w=""; h=""
-          if (match(p,/"width"[[:space:]]*:[[:space:]]*[0-9]+/)) { s=substr(p,RSTART,RLENGTH); sub(/.*:/,"",s); gsub(/[^0-9]/,"",s); w=s }
-          if (match(p,/"height"[[:space:]]*:[[:space:]]*[0-9]+/)) { s=substr(p,RSTART,RLENGTH); sub(/.*:/,"",s); gsub(/[^0-9]/,"",s); h=s }
-          if (w!="" && h!="") { print w, h; exit } } } }')
-    _mib3_w=${_mib3_wh%% *}; _mib3_h=${_mib3_wh#* }
-    [ "$_mib3_wh" != "$_mib3_w" ] || _mib3_h=""
-    case "$_mib3_w:$_mib3_h" in *[!0-9:]*) ;; *:*)
-      if [ -n "$_mib3_w" ] && [ -n "$_mib3_h" ] && [ "$_mib3_w" -ge 320 ] && [ "$_mib3_w" -le 4096 ] \
-         && [ "$_mib3_h" -ge 200 ] && [ "$_mib3_h" -le 2160 ]; then
-        MIB3_CLUSTER_W=$_mib3_w; MIB3_CLUSTER_H=$_mib3_h; return 0
-      fi ;; esac
-  done
+  _mib3_wh=$(mib3__host dims --dmp "$_mib3_dmp") || return 0
+  _mib3_w=${_mib3_wh%% *}; _mib3_h=${_mib3_wh#* }
+  case "$_mib3_w:$_mib3_h" in *[!0-9:]*) return 0 ;; esac
+  [ -n "$_mib3_w" ] && [ -n "$_mib3_h" ] || return 0
+  MIB3_CLUSTER_W=$_mib3_w; MIB3_CLUSTER_H=$_mib3_h
 }
 
 mib3_write_shim_cfg() {   # <enabled> <mode> <eta> <w> <h> [url] [va_initial]

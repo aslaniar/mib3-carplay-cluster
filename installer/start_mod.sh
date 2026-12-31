@@ -16,7 +16,7 @@
 set -u
 export PATH=/usr/sbin:/sbin:/usr/bin:/bin
 
-SHIM_PIN=aca09ea5686e16c8a966319f2be3c532
+SHIM_PIN=f9eece53c02ded778490d17e227ac137
 SENDER_PIN=6a8e31412055509ca544847240d9bbac
 WHEEL_PIN=9dab52a49e8a757b7dda7720c3ad9ea9
 CPS_JAR=cps-agent-202612291945.jar
@@ -56,6 +56,7 @@ chmod 755 "$KIT"/*.sh "$KIT/pathbctl" "$KIT/mib3shim.so" "$KIT/mib3clusterstream
           "$KIT/mib3wheel" "$KIT/hmilive"/*.sh 2>/dev/null || true
 chmod 644 "$KIT"/*.py "$KIT/pathb"/*.py "$KIT/hmilive"/*.jar 2>/dev/null || true
 
+MIB3_HOST_PY="$KIT/mib3_host.py"
 for _lib in "$KIT/mib3_env.sh" "$SRC/mib3_env.sh" /tmp/kit/mib3_env.sh; do
   [ -f "$_lib" ] && { . "$_lib"; break; }
 done

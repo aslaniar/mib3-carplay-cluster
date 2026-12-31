@@ -40,7 +40,7 @@ fi
   || { echo "ERROR: pass --carrier <dir> containing LG-signed Meta/ and Data/" >&2; exit 1; }
 
 # Pinned field-verified builds
-SHIM_PIN=aca09ea5686e16c8a966319f2be3c532
+SHIM_PIN=f9eece53c02ded778490d17e227ac137
 SENDER_PIN=6a8e31412055509ca544847240d9bbac
 WHEEL_PIN=9dab52a49e8a757b7dda7720c3ad9ea9
 CPS_JAR=cps-agent-202612291945.jar
@@ -83,6 +83,7 @@ cp "$REPO/src/control/wheel_zoom.sh"     "$STICK/mib3carplay/kit/"
 cp "$REPO/src/control/push_kit.sh"       "$STICK/mib3carplay/kit/"
 cp "$REPO/src/control/pathb/msport.py"   "$STICK/mib3carplay/kit/"
 cp "$REPO/src/control/mib3_env.sh"       "$STICK/mib3carplay/kit/"
+cp "$REPO/src/control/mib3_host.py"      "$STICK/mib3carplay/kit/"
 cp "$REPO/src/inject/run_inject.sh"      "$STICK/mib3carplay/kit/"
 cp "$REPO/src/inject/inject.py"          "$STICK/mib3carplay/kit/"
 cp "$REPO/src/inject/inject_shim.py"     "$STICK/mib3carplay/kit/"
@@ -94,6 +95,7 @@ cp "$REPO/bin/$ATTACH_JAR"               "$STICK/mib3carplay/kit/hmilive/"
 cp "$REPO/src/hmi/hmi_menu_up.sh"        "$STICK/mib3carplay/kit/hmilive/"
 cp "$REPO/src/hmi/carplay_mode_watch.sh" "$STICK/mib3carplay/kit/hmilive/"
 cp "$REPO/src/control/mib3_env.sh"       "$STICK/mib3carplay/kit/hmilive/"
+cp "$REPO/src/control/mib3_host.py"      "$STICK/mib3carplay/kit/hmilive/"
 
 chmod 755 "$STICK/fix_hw_partnumber.sh" \
           "$STICK/mib3carplay"/*.sh \
@@ -104,6 +106,7 @@ chmod 755 "$STICK/fix_hw_partnumber.sh" \
           "$STICK/mib3carplay/kit/mib3wheel" \
           "$STICK/mib3carplay/kit/hmilive"/*.sh
 chmod 644 "$STICK/mib3carplay/kit"/*.py \
+          "$STICK/mib3carplay/kit/hmilive"/*.py \
           "$STICK/mib3carplay/kit/hmilive"/*.jar
 
 # Remove any macOS junk

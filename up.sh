@@ -31,7 +31,7 @@ set -u
 # The shim is the build with the cluster nav-text gate (the address and
 # arrival-time bands), the tuned safe area, and the PPID profile patch
 # (mib3ppid.c -- the Maps cluster canvas at a sustained 30).
-SHIM_PIN=aca09ea5686e16c8a966319f2be3c532
+SHIM_PIN=f9eece53c02ded778490d17e227ac137
 SENDER_PIN=6a8e31412055509ca544847240d9bbac
 WHEEL_PIN=9dab52a49e8a757b7dda7720c3ad9ea9
 CPS_JAR=cps-agent-202612291945.jar
@@ -50,6 +50,7 @@ warn() { say "WARN: $*"; }
 die()  { say "STOP: $*"; exit 1; }
 
 MIB3_ENV_LOG=$LOG
+MIB3_HOST_PY="$HERE/src/control/mib3_host.py"
 for _lib in "$HERE/src/control/mib3_env.sh" "$HERE/mib3_env.sh" /tmp/kit/mib3_env.sh; do
   [ -f "$_lib" ] && { . "$_lib"; break; }
 done
@@ -74,6 +75,7 @@ src/control/deliver_ctl.sh:deliver_ctl.sh
 src/control/wheel_zoom.sh:wheel_zoom.sh
 src/control/pathb/msport.py:msport.py
 src/control/mib3_env.sh:mib3_env.sh
+src/control/mib3_host.py:mib3_host.py
 src/inject/run_inject.sh:run_inject.sh
 src/inject/inject.py:inject.py
 src/inject/inject_shim.py:inject_shim.py
@@ -150,6 +152,7 @@ if [ -f "$HERE/bin/$CPS_JAR" ] && [ -f "$HERE/bin/$ATTACH_JAR" ] \
   cp -f "$HERE/src/hmi/hmi_menu_up.sh" "$MENU_KIT/hmi_menu_up.sh"
   cp -f "$HERE/src/hmi/carplay_mode_watch.sh" "$MENU_KIT/carplay_mode_watch.sh"
   cp -f "$HERE/src/control/mib3_env.sh" "$MENU_KIT/mib3_env.sh"
+  cp -f "$HERE/src/control/mib3_host.py" "$MENU_KIT/mib3_host.py"
   chmod 755 "$MENU_KIT"/*.sh 2>/dev/null
   chk "hmilive/$CPS_JAR"    "$CPS_JAR_PIN" "menu agent"
   chk "hmilive/$ATTACH_JAR" "$ATTACH_PIN"  "menu attach-client"

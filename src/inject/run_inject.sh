@@ -29,7 +29,7 @@ STICK="$(cd "$(dirname "$0")" && pwd)"
 # `bash tests/run_ppid.sh` must pass with 0 failures.
 # The fence exists because a stale shim on this unit looks healthy from every
 # counter, so an md5 mismatch aborts before anything is persisted.
-WANT_MD5=aca09ea5686e16c8a966319f2be3c532
+WANT_MD5=f9eece53c02ded778490d17e227ac137
 # DELIBERATE VALIDATION ESCAPE: set MIB3_SHIP_NEW_MD5=<md5> to inject a build
 # that has not run on the car yet.  It must be stated, never implied.
 if [ -n "${MIB3_SHIP_NEW_MD5:-}" ]; then

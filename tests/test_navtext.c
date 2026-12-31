@@ -313,28 +313,32 @@ int main(int argc, char **argv)
 
   /* 7) fail-open: malformed / unknown shapes ---------------------------- */
   setenv("MIB3_SHIM_NAVTEXT", "filter", 1);
-  unsetenv("MIB3_SHIM_NAVTEXT_TECH");               /* default: tech fallback on */
+  unsetenv("MIB3_SHIM_NAVTEXT_TECH");               /* default: tech fallback OFF */
   n = make_record(pkt, 100, 9, 24);                 /* impossible technology */
   ok(mib3_navtext_send(cfd, pkt, (unsigned long)n, 0) == n && read_record(conn, got, sizeof(got)) == n,
      "fail-open: evt 100 with a bogus technology is forwarded");
-  /* 7a) technology fallback: a valid CarPlay record with an unknown id is
-   * dropped in filter mode; the drop is logged distinctly as DROP(tech). */
+  n = make_record(pkt, 150, 1, 24);
+  ok(mib3_navtext_send(cfd, pkt, (unsigned long)n, 0) == n && read_record(conn, got, sizeof(got)) == n,
+     "default filter: unknown CarPlay id (evt=150, tech=1) is forwarded");
+  /* 7a) opt-in technology fallback: a valid CarPlay record with an unknown
+   * id is dropped in filter mode and logged distinctly as DROP(tech). */
+  setenv("MIB3_SHIM_NAVTEXT_TECH", "1", 1);
   n = make_record(pkt, 150, 1, 24);
   ok(mib3_navtext_send(cfd, pkt, (unsigned long)n, 0) == n && read_record(conn, got, sizeof(got)) < 0,
-     "tech fallback: unknown CarPlay id (evt=150, tech=1) is dropped in filter mode");
+     "tech fallback opt-in: unknown CarPlay id (evt=150, tech=1) is dropped");
   ok(g_drop_tech_lines >= 1, "the technology drop is logged as DROP(tech) evt=");
   ok(g_drop_lines >= 1, "the listed-id drops are still logged as DROP evt=");
   n = make_record(pkt, 150, 0, 24);                 /* unknown id, other tech */
   ok(mib3_navtext_send(cfd, pkt, (unsigned long)n, 0) == n && read_record(conn, got, sizeof(got)) == n,
-     "tech fallback: unknown event id with tech=0 is forwarded");
+     "tech fallback opt-in: unknown event id with tech=0 is forwarded");
   n = make_record(pkt, 4096, 1, 24);                /* evt > 4095: malformed */
   ok(mib3_navtext_send(cfd, pkt, (unsigned long)n, 0) == n && read_record(conn, got, sizeof(got)) == n,
      "fail-open: an evt>4095 buffer is forwarded even with tech=1");
-  /* 7b) MIB3_SHIM_NAVTEXT_TECH=0 restores the old exact-id filter live */
+  /* 7b) turning the fallback off restores the exact-id filter live */
   setenv("MIB3_SHIM_NAVTEXT_TECH", "0", 1);
   n = make_record(pkt, 150, 1, 24);
   ok(mib3_navtext_send(cfd, pkt, (unsigned long)n, 0) == n && read_record(conn, got, sizeof(got)) == n,
-     "MIB3_SHIM_NAVTEXT_TECH=0: unknown CarPlay id is forwarded (old filter)");
+     "MIB3_SHIM_NAVTEXT_TECH=0: unknown CarPlay id is forwarded (exact-id filter)");
   n = make_record(pkt, 100, 1, 24);
   ok(mib3_navtext_send(cfd, pkt, (unsigned long)n, 0) == n && read_record(conn, got, sizeof(got)) < 0,
      "MIB3_SHIM_NAVTEXT_TECH=0: listed id 100 is still dropped");

@@ -79,9 +79,9 @@
  *                               given car.
  *
  *   MIB3_SHIM_NAVTEXT_DROP=100,101,102  (default) the ids filter drops
- *   MIB3_SHIM_NAVTEXT_TECH=off          disable the tech==1 fallback in filter
- *                                       mode (default on: every valid CarPlay
- *                                       record is dropped in filter mode)
+ *   MIB3_SHIM_NAVTEXT_TECH=on           opt-in tech==1 fallback in filter
+ *                                       mode (default off: only listed event
+ *                                       ids are dropped)
  *   MIB3_SHIM_NAVTEXT_PATH=/tmp/Simple_Socket     the target socket
  *
  * The socket is the real one in every mode: a hook never replaces the fd, never
@@ -489,15 +489,16 @@ static int nt_wants_event(nt_u32 evt)
   return 0;
 }
 
-/* The filter's cheap fallback for a CarPlay build/session whose guidance id
- * is not in the configured list: every valid technology==1 record is dropped.
- * Default on; MIB3_SHIM_NAVTEXT_TECH=0/off/no restores exact-id filtering. */
+/* Optional fallback for a CarPlay build/session whose guidance id is not in
+ * the configured list: every valid technology==1 record is dropped.  OFF by
+ * default -- the shipping LG unit uses events 100/101 and the exact-id filter
+ * must not silently widen to every record on the socket. */
 static int nt_tech_fallback_enabled(void)
 {
   char v[16];
-  if (!nt_knob("MIB3_SHIM_NAVTEXT_TECH", v, (unsigned long)sizeof(v))) return 1;
-  if (nt_eq(v, "0") || nt_eq(v, "off") || nt_eq(v, "no") || nt_eq(v, "none")) return 0;
-  return 1;
+  if (!nt_knob("MIB3_SHIM_NAVTEXT_TECH", v, (unsigned long)sizeof(v))) return 0;
+  if (nt_eq(v, "1") || nt_eq(v, "on") || nt_eq(v, "yes") || nt_eq(v, "true")) return 1;
+  return 0;
 }
 
 /* ==========================================================================

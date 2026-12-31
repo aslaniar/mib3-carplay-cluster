@@ -480,6 +480,7 @@ void drain_queues(void *session)
         command_show_scene(session, "control socket scene");
         command_request_keyframe(session, "control socket scene");
     }
+    command_pump_night_mode(session);
     {
         int dropped = __atomic_exchange_n(&sceneAddressDropped, 0, __ATOMIC_RELAXED);
         if (dropped) log_number("scene", "requests dropped", (word64)dropped, 0);

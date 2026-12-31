@@ -88,7 +88,7 @@ if [ -x "$HOSTBIN" ]; then
   if "$HOSTBIN" >"$OUT/hook.log" 2>&1; then
     chk N3_hook_behaviour "$(grep -q '  ok ' "$OUT/hook.log" && echo 1 || echo 0)" "$(grep -c '  ok ' "$OUT/hook.log") checks"
     chk N4_fail_open "$(grep -q 'fail-open' "$OUT/hook.log" && echo 1 || echo 0)" "malformed input forwarded"
-    chk N4b_tech_fallback "$(grep -q 'tech fallback: unknown CarPlay id' "$OUT/hook.log" && echo 1 || echo 0)" "tech=1 unknown id dropped in filter mode"
+    chk N4b_tech_fallback "$(grep -q 'default filter: unknown CarPlay id' "$OUT/hook.log" && grep -q 'tech fallback opt-in: unknown CarPlay id' "$OUT/hook.log" && echo 1 || echo 0)" "tech fallback default off, opt-in drops unknown tech=1"
     chk N4c_tech_knob "$(grep -q 'MIB3_SHIM_NAVTEXT_TECH=0: unknown CarPlay id' "$OUT/hook.log" && echo 1 || echo 0)" "TECH=0 restores exact-id filter"
     chk N4d_suffix_path "$(grep -q 'suffix path: /other/dir/Simple_Socket matches' "$OUT/hook.log" && grep -q 'suffix path: /tmp/Simple_SocketX does not match' "$OUT/hook.log" && echo 1 || echo 0)" "Simple_Socket basename suffix path match"
     chk N5_live_knob "$(grep -q 'live knob' "$OUT/hook.log" && echo 1 || echo 0)" "off takes effect per record"

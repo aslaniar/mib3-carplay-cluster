@@ -38,6 +38,7 @@ static volatile long staleAnswerCount = 0;
 static volatile long keyframeAckCount = 0;
 static unsigned long periodicKeyframeSentCount = 0;
 static volatile int live_night_mode = -1;   /* -1 = unknown until reported */
+static volatile int night_mode_pending = 0;
 
 /* Lock-free SPSC-ish ring written by command_acknowledged (libAirPlay HTTP
  * thread, ZERO file I/O) and drained on the receiver thread. */
@@ -49,12 +50,14 @@ void shim_commands_set_session(void *session)
 {
     __atomic_store_n(&current_command_session, session, __ATOMIC_RELEASE);
     __atomic_fetch_add(&current_command_generation, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&night_mode_pending, 1, __ATOMIC_RELEASE);
 }
 
 void shim_commands_invalidate_session(void)
 {
     __atomic_store_n(&current_command_session, (void *)0, __ATOMIC_RELEASE);
     __atomic_fetch_add(&current_command_generation, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&night_mode_pending, 0, __ATOMIC_RELEASE);
 }
 
 int shim_commands_session_is_current(void *session)
@@ -278,12 +281,14 @@ void command_request_keyframe(void *session, const char *reason)
 
 void command_note_night_mode(int night)
 {
-    live_night_mode = night ? 1 : 0;
+    int value = night ? 1 : 0;
+    int previous = __atomic_exchange_n(&live_night_mode, value, __ATOMIC_ACQ_REL);
+    if (previous != value)
+        __atomic_store_n(&night_mode_pending, 1, __ATOMIC_RELEASE);
 }
 
-/* BUG #1 FIX: read MIB3_SHIM_NIGHT from our config store instead of passing
- * current_command_session (an AirPlayReceiverSessionPrivate*) into
- * dictionary_read_integer() as if it were a CFDictionary! */
+/* Send setNightMode only from the receiver thread (stream start or the
+ * queued-command pump).  Never called synchronously from the framework seam. */
 void command_set_night_mode(void *session)
 {
     mutableCoreFoundationDictionary parameters;
@@ -296,9 +301,10 @@ void command_set_night_mode(void *session)
         && nightSetting[0]) {
         nightModeValue = shim_config_flag("MIB3_SHIM_NIGHT", 0);
     } else {
-        nightModeValue = live_night_mode;
+        nightModeValue = __atomic_load_n(&live_night_mode, __ATOMIC_ACQUIRE);
         if (nightModeValue < 0) return;
     }
+    __atomic_store_n(&night_mode_pending, 0, __ATOMIC_RELEASE);
     shim_advert_get_display_id(displayId, sizeof(displayId));
     if (!displayId[0]) return;
 
@@ -308,6 +314,13 @@ void command_set_night_mode(void *session)
     log_number("commands", "set night mode result",
                (word64)(word32)send_command(session, "setNightMode", parameters), 0);
     if (release_object) release_object(parameters);
+}
+
+void command_pump_night_mode(void *session)
+{
+    if (!session) return;
+    if (__atomic_exchange_n(&night_mode_pending, 0, __ATOMIC_ACQ_REL))
+        command_set_night_mode(session);
 }
 
 void command_switch_view_area(void *session, int areaIndex, const char *reason)

@@ -88,6 +88,7 @@ PY
 fi
 conn=1; ready=1; bound=0; last=""
 if [ -n "${FAKE_BOUND:-}" ]; then bound=$FAKE_BOUND; echo us >"$H"; fi
+trap '[ "${bound:-0}" != "0" ] && [ "$(cat "$H" 2>/dev/null)" = "us" ] && rm -f "$H"; exit 0' TERM INT HUP
 while :; do
   _c=""; [ -r "$C" ] && _c=$(cat "$C" 2>/dev/null)
   if [ "$_c" != "$last" ]; then
@@ -151,13 +152,17 @@ reset_all(){
   [ -f "$TMP/pathb_sender.pid" ] && kill "$(cat "$TMP/pathb_sender.pid")" 2>/dev/null
   pkill -f "$TMP/fake_sender.sh" 2>/dev/null
   sleep 0.2
-  rm -rf "$TMP/pathb_daemon.lock"
+  rm -rf "$TMP/pathb_daemon.lock" "$TMP/hmilive" "$TMP/state"
   rm -f "$TMP"/pathb_sender.pid "$TMP"/pathb_conn.state "$TMP"/pathb_sender.ctl \
         "$TMP"/pathb_daemon.state "$TMP"/pathb_daemon.log "$TMP"/pathb_daemon.cmd \
         "$TMP"/pathb_daemon.pause "$TMP"/pathb_daemon.pid "$TMP"/order.log \
         "$TMP"/port_held "$TMP"/pathb_event.lines "$TMP"/back_fail \
         "$TMP"/park.env "$TMP"/back.env "$TMP"/pathb_sport "$TMP"/mib3cluster.sock \
-        "$TMP"/pathb_sender.log "$TMP"/pathb_deliver.log
+        "$TMP"/pathb_sender.log "$TMP"/pathb_deliver.log \
+        "$TMP"/wheel.pid "$TMP"/wheel_fake.pid "$TMP"/mib3shim.cfg \
+        "$TMP"/carplay_enabled "$TMP"/carplay_mode "$TMP"/carplay_eta \
+        "$TMP"/mib3zoom.sock
+  pkill -f "$TMP/mib3wheel" 2>/dev/null
 }
 dstart(){ nohup sh "$DAEMON" run >"$TMP/daemon.stdout" 2>&1 & sleep 0.8; }
 dstate(){ sed -n 's/^state=\([A-Z]*\).*/\1/p' "$TMP/pathb_daemon.state" 2>/dev/null; }
@@ -480,6 +485,156 @@ sh -n "$KIT/wheel_zoom.sh" 2>/dev/null && chk d24_wheel_syntax 1 "wheel_zoom.sh 
 dstart
 chk d24_oracle_off_default "$( has x 'oracle=0' "$TMP/pathb_daemon.log" )" "oracle=0 by default (no 8 MB/min log hose)"
 reset_all
+
+echo
+echo "############ D25: operator resume from DEGRADED recovers ############"
+reset_all
+: >"$TMP/back_fail"
+printf 'mss\n' >"$TMP/port_held"
+dstart
+take_active >/dev/null 2>&1
+ev session_finalized
+_i=0; while [ "$_i" -lt 100 ]; do
+  [ "$(dstate)" = "DEGRADED" ] && break; sleep 0.05; _i=$((_i+1)); done
+chk d25_degraded "$( [ "$(dstate)" = "DEGRADED" ] && echo 1 || echo 0 )" "DEGRADED ($(dstate))"
+rm -f "$TMP/back_fail"
+PATHB_RAM="$TMP" sh "$CLI" resume >/dev/null 2>&1
+if wait_state ACTIVE 7000; then chk d25_resume_from_degraded 1 "ACTIVE after resume from DEGRADED"; else chk d25_resume_from_degraded 0 "$(dstate)"; fi
+chk d25_logged_recover "$( has x 'clearing DEGRADED' "$TMP/pathb_daemon.log" )" "recovery path logged"
+reset_all
+
+echo
+echo "############ D26: repark tick while ACTIVE sees a re-created nav element ############"
+reset_all
+export PATHB_D_REPARK_CMD="printf 'REPARK: nav element appeared while active -- deleting nav\\n'"
+export PATHB_REPARK_MS=100
+printf 'mss\n' >"$TMP/port_held"
+dstart
+take_active >/dev/null 2>&1
+sleep 0.8
+chk d26_repark_logged "$( has x 'ACTIVE: nav element was re-created -- re-parked' "$TMP/pathb_daemon.log" )" "repark event logged"
+chk d26_repark_output "$( has x 'REPARK: nav element appeared' "$TMP/pathb_deliver.log" )" "deliver output archived"
+chk d26_still_active "$( [ "$(dstate)" = "ACTIVE" ] && echo 1 || echo 0 )" "still ACTIVE"
+unset PATHB_D_REPARK_CMD PATHB_REPARK_MS
+reset_all
+
+echo
+echo "############ D27: wheel watcher failure is visible and retried ############"
+reset_all
+cat >"$TMP/fake_wheel.sh" <<'WHEEL'
+#!/bin/sh
+R="$PATHB_RAM"
+case "${1:-}" in
+  labels) exit 0 ;;
+  start)
+    n=$(cat "$R/wheel_fail_count" 2>/dev/null || echo 0)
+    if [ "$n" -gt 0 ]; then
+      echo $((n-1)) >"$R/wheel_fail_count"
+      echo "[wheel] maprenderer RSI endpoint not found"
+      exit 1
+    fi
+    if [ -r "$MIB3_WHEEL_PIDFILE" ]; then
+      _p=$(cat "$MIB3_WHEEL_PIDFILE" 2>/dev/null)
+      if [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null; then
+        echo "already running (pid $_p)"; exit 0
+      fi
+    fi
+    printf '#!/bin/sh\nexec /bin/sleep 300\n' >"$R/mib3wheel"
+    chmod +x "$R/mib3wheel"
+    "$R/mib3wheel" >/dev/null 2>&1 &
+    _p=$!
+    echo "$_p" >"$MIB3_WHEEL_PIDFILE"
+    echo "running (pid $_p)"
+    exit 0 ;;
+  stop)
+    if [ -r "$MIB3_WHEEL_PIDFILE" ]; then
+      kill "$(cat "$MIB3_WHEEL_PIDFILE" 2>/dev/null)" 2>/dev/null || true
+      rm -f "$MIB3_WHEEL_PIDFILE"
+    fi
+    exit 0 ;;
+esac
+exit 0
+WHEEL
+chmod +x "$TMP/fake_wheel.sh"
+printf '2\n' >"$TMP/wheel_fail_count"
+export PATHB_WHEEL_SH="$TMP/fake_wheel.sh"
+export PATHB_WHEEL_RETRY_MS=200 PATHB_WHEEL_CHECK_MS=200
+export MIB3_WHEEL_PIDFILE="$TMP/wheel.pid"
+dstart
+_i=0; while [ "$_i" -lt 100 ]; do
+  grep -q 'wheel: watcher ready' "$TMP/pathb_daemon.log" 2>/dev/null && break
+  sleep 0.05; _i=$((_i+1)); done
+chk d27_failure_logged "$( has x 'wheel: start failed' "$TMP/pathb_daemon.log" )" "start failure logged"
+chk d27_retry_became_ready "$( has x 'wheel: watcher ready' "$TMP/pathb_daemon.log" )" "retry succeeded"
+_i=0; while [ "$_i" -lt 100 ]; do
+  grep -q 'wheel=ready' "$TMP/pathb_daemon.state" 2>/dev/null && break
+  sleep 0.05; _i=$((_i+1)); done
+chk d27_state_wheel_ready "$( has x 'wheel=ready' "$TMP/pathb_daemon.state" )" "state reports wheel=ready"
+# kill the watcher: the daemon must notice and restart it
+kill "$(cat "$MIB3_WHEEL_PIDFILE" 2>/dev/null)" 2>/dev/null
+rm -f "$MIB3_WHEEL_PIDFILE"
+_i=0; while [ "$_i" -lt 100 ]; do
+  grep -q 'watcher is no longer running' "$TMP/pathb_daemon.log" 2>/dev/null && break
+  sleep 0.05; _i=$((_i+1)); done
+chk d27_death_detected "$( has x 'watcher is no longer running' "$TMP/pathb_daemon.log" )" "watcher death detected"
+_i=0; while [ "$_i" -lt 100 ]; do
+  _rn=$(grep -c 'wheel: watcher ready' "$TMP/pathb_daemon.log" 2>/dev/null); [ -n "$_rn" ] || _rn=0
+  [ "$_rn" -ge 2 ] && break
+  sleep 0.05; _i=$((_i+1)); done
+_rcnt=$(grep -c 'wheel: watcher ready' "$TMP/pathb_daemon.log" 2>/dev/null); [ -n "$_rcnt" ] || _rcnt=0
+chk d27_restarted "$( [ "$_rcnt" -ge 2 ] && echo 1 || echo 0 )" "watcher restarted"
+unset PATHB_WHEEL_SH PATHB_WHEEL_RETRY_MS PATHB_WHEEL_CHECK_MS MIB3_WHEEL_PIDFILE
+reset_all
+
+echo
+echo "############ D28: watcher + daemon toggle off/on end to end ############"
+reset_all
+export MIB3_ENV_SH="$KIT/mib3_env.sh"
+export MIB3_HOST_PY="$(cd "$HERE/.." && pwd)/src/control/mib3_host.py"
+export MIB3_SHIM_CFG="$TMP/mib3shim.cfg"
+export MIB3_STATE_DIR="$TMP/state"
+mkdir -p "$TMP/state"
+printf 'on\n' >"$TMP/carplay_enabled"
+printf 'center\n' >"$TMP/carplay_mode"
+printf 'off\n' >"$TMP/carplay_eta"
+printf 'on\n' >"$TMP/state/enabled"
+printf 'center\n' >"$TMP/state/mode"
+printf 'off\n' >"$TMP/state/eta"
+printf 'mss\n' >"$TMP/port_held"
+dstart
+take_active >/dev/null 2>&1
+nohup sh "$HERE/../src/hmi/carplay_mode_watch.sh" >"$TMP/watcher.out" 2>&1 &
+_WPID=$!
+_i=0; while [ "$_i" -lt 100 ]; do
+  [ -s "$TMP/hmilive/carplay_mode_apply.log" ] && break
+  sleep 0.05; _i=$((_i+1)); done
+sleep 0.5
+chk d28_started_active "$( [ "$(dstate)" = "ACTIVE" ] && echo 1 || echo 0 )" "ACTIVE before toggle"
+printf 'off\n' >"$TMP/carplay_enabled"
+if wait_state IDLE 7000; then chk d28_toggle_off_releases 1 "IDLE after toggle off"; else chk d28_toggle_off_releases 0 "$(dstate)"; fi
+chk d28_pause_marker "$( [ -f "$TMP/pathb_daemon.pause" ] && echo 1 || echo 0 )" "pause marker present"
+chk d28_persisted_off "$( [ "$(cat "$TMP/state/enabled" 2>/dev/null | tr -d ' \r\n')" = "off" ] && echo 1 || echo 0 )" "state persisted off"
+printf 'on\n' >"$TMP/carplay_enabled"
+if wait_state ACTIVE 7000; then chk d28_toggle_on_retakes 1 "ACTIVE after toggle on"; else chk d28_toggle_on_retakes 0 "$(dstate)"; fi
+chk d28_pause_removed "$( [ ! -f "$TMP/pathb_daemon.pause" ] && echo 1 || echo 0 )" "pause marker removed"
+chk d28_persisted_on "$( [ "$(cat "$TMP/state/enabled" 2>/dev/null | tr -d ' \r\n')" = "on" ] && echo 1 || echo 0 )" "state persisted on"
+chk d28_watcher_logged "$( has x 'cluster_map=off' "$TMP/hmilive/carplay_mode_apply.log" )" "watcher logged off"
+chk d28_watcher_resume_logged "$( has x 'cluster_map=on' "$TMP/hmilive/carplay_mode_apply.log" )" "watcher logged on"
+kill "$_WPID" 2>/dev/null
+unset MIB3_ENV_SH MIB3_HOST_PY MIB3_SHIM_CFG MIB3_STATE_DIR
+reset_all
+
+echo
+echo "############ D29: watcher startup fails loudly without mib3_env.sh ############"
+_TW="$TMP/watch_isolated"
+mkdir -p "$_TW"
+cp "$HERE/../src/hmi/carplay_mode_watch.sh" "$_TW/watch.sh"
+PATHB_RAM="$_TW/ram" MIB3_MODE_LOG="$_TW/apply.log" MIB3_ENV_SH="/nonexistent/mib3_env.sh" \
+  sh "$_TW/watch.sh" >/dev/null 2>&1
+_wrc=$?
+chk d29_missing_env_exits_nonzero "$( [ "$_wrc" != "0" ] && echo 1 || echo 0 )" "watcher exited non-zero (rc=$_wrc)"
+chk d29_missing_env_logged "$( has x 'FATAL: mib3_env.sh could not be loaded' "$_TW/apply.log" )" "FATAL logged"
+rm -rf "$_TW"
 
 echo
 echo "============================================================"

@@ -21,25 +21,29 @@
 # ============================================================================
 export PATH=/usr/sbin:/sbin:/usr/bin:/bin
 
-log=/dev/shm/hmilive/carplay_mode_apply.log
-enabled_file=/dev/shm/carplay_enabled
-mode_file=/dev/shm/carplay_mode
-eta_file=/dev/shm/carplay_eta
-pause_file=/dev/shm/pathb_daemon.pause
-cmd_file=/dev/shm/pathb_daemon.cmd
+RAM="${PATHB_RAM:-/dev/shm}"
+log="${MIB3_MODE_LOG:-$RAM/hmilive/carplay_mode_apply.log}"
+enabled_file="$RAM/carplay_enabled"
+mode_file="$RAM/carplay_mode"
+eta_file="$RAM/carplay_eta"
+pause_file="$RAM/pathb_daemon.pause"
+cmd_file="$RAM/pathb_daemon.cmd"
 state_dir="${MIB3_STATE_DIR:-/data/mib3carplay/state}"
-sock="${MIB3_SHIM_ZOOM_SOCK:-/dev/shm/mib3zoom.sock}"
+sock="${MIB3_SHIM_ZOOM_SOCK:-$RAM/mib3zoom.sock}"
 target_env="${MIB3_TARGET_ENV:-/tmp/kit/target_env.py}"
 PY=/usr/bin/python
 [ -x "$PY" ] || PY=python
 
-for _lib in "${MIB3_ENV_SH:-}" "$(dirname "$0")/mib3_env.sh" /dev/shm/hmilive/mib3_env.sh /tmp/kit/hmilive/mib3_env.sh /tmp/kit/mib3_env.sh; do
+mkdir -p "$RAM/hmilive" "$(dirname "$log")" 2>/dev/null || true
+
+for _lib in "${MIB3_ENV_SH:-}" "$(dirname "$0")/mib3_env.sh" "$RAM/hmilive/mib3_env.sh" /tmp/kit/hmilive/mib3_env.sh /tmp/kit/mib3_env.sh; do
   [ -n "$_lib" ] && [ -f "$_lib" ] && { . "$_lib"; break; }
 done
-command -v mib3_write_shim_cfg >/dev/null 2>&1 || { echo "carplay_mode_watch: missing mib3_env.sh" >>"$log" 2>/dev/null; exit 1; }
+if ! command -v mib3_write_shim_cfg >/dev/null 2>&1; then
+  echo "$(date) FATAL: mib3_env.sh could not be loaded" >>"$log" 2>/dev/null || true
+  exit 1
+fi
 MIB3_ENV_LOG=$log
-
-mkdir -p /dev/shm/hmilive 2>/dev/null || true
 
 # Seed RAM files from persisted state (if present and RAM not yet populated)
 if [ -d "$state_dir" ]; then
@@ -104,6 +108,11 @@ s.close()
 PY
 }
 
+send_daemon_cmd() {   # atomic command file write (never a truncated command)
+  _cmd_tmp="${cmd_file}.tmp.$$"
+  printf '%s\n' "$1" >"$_cmd_tmp" 2>/dev/null && mv -f "$_cmd_tmp" "$cmd_file" 2>/dev/null
+}
+
 nap() {
   if [ -x /bin/usleep ]; then /bin/usleep 200000 2>/dev/null && return 0; fi
   if command -v usleep >/dev/null 2>&1; then usleep 200000 2>/dev/null && return 0; fi
@@ -127,15 +136,17 @@ while true; do
       last_saved="$en:$m:$eta"
     fi
 
-    # Drive Path B daemon pause/release/resume whenever enabled toggles
+    # Drive Path B daemon pause/release/resume whenever enabled changes.  On
+    # watcher startup (last_en empty) an "on" state also sends resume so a
+    # restarted watcher self-heals a paused/released daemon.
     if [ "$en" != "$last_en" ]; then
       if [ "$en" = "off" ]; then
         : > "$pause_file" 2>/dev/null || true
-        printf 'release\n' > "$cmd_file" 2>/dev/null || true
+        send_daemon_cmd release
         echo "$(date) cluster_map=off -> paused daemon & requested release" >> "$log"
       else
         rm -f "$pause_file" 2>/dev/null || true
-        [ -n "$last_en" ] && printf 'resume\n' > "$cmd_file" 2>/dev/null || true
+        send_daemon_cmd resume
         echo "$(date) cluster_map=on -> unpaused daemon & requested resume" >> "$log"
       fi
       last_en="$en"

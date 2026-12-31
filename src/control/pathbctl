@@ -87,7 +87,7 @@ send_cmd(){
 
 read_state(){
   S_STATE="?"; S_SINCE=0; S_STARTED=0; S_REASON="?"; S_PORT="-"
-  S_BOUND=0; S_CONN=0; S_READY=0; S_AU=0; S_OUT=0; S_PAUSED="?"; S_SENDER="-"
+  S_BOUND=0; S_CONN=0; S_READY=0; S_AU=0; S_OUT=0; S_PAUSED="?"; S_SENDER="-"; S_WHEEL="?"
   [ -r "$STATE" ] || return 1
   _l=""; read -r _l <"$STATE" 2>/dev/null || true
   for _kv in $_l; do
@@ -103,6 +103,7 @@ read_state(){
       au=*)         S_AU=${_kv#au=} ;;
       out=*)        S_OUT=${_kv#out=} ;;
       paused=*)     S_PAUSED=${_kv#paused=} ;;
+      wheel=*)      S_WHEEL=${_kv#wheel=} ;;
       sender=*)     S_SENDER=${_kv#sender=} ;;
     esac
   done
@@ -135,6 +136,7 @@ case "${1:-status}" in
       fi
       echo "  phone      ${S_AU:-0} access units in, ${S_OUT:-0} sent"
       echo "  sender     ${S_SENDER:--}, bound=${S_BOUND:-0}"
+      echo "  wheel      ${S_WHEEL:-?}"
       echo "  pause      ${S_PAUSED:-?}$( [ -f "$PAUSEF" ] && echo ' (marker present)' )"
       echo "  log        $LOG"
       if [ -r "$LOG" ]; then

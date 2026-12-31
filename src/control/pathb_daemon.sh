@@ -65,10 +65,16 @@ TAKEOVER_MS=${PATHB_TAKEOVER_MS:-25000}
 DISC_MS=${PATHB_DISC_MS:-5000}
 LOG_MAX=${PATHB_LOG_MAX:-65536}
 SUBLOG_MAX=${PATHB_SUBLOG_MAX:-131072}
+WHEEL_RETRY_MS=${PATHB_WHEEL_RETRY_MS:-5000}
+WHEEL_CHECK_MS=${PATHB_WHEEL_CHECK_MS:-2000}
+REPARK_MS=${PATHB_REPARK_MS:-3000}
+WHEEL_PIDF=${MIB3_WHEEL_PIDFILE:-/dev/shm/wheel.pid}
+WHEEL_SH=${PATHB_WHEEL_SH:-}
 
 PARK_CMD=${PATHB_D_PARK_CMD:-}
 BACK_CMD=${PATHB_D_BACK_CMD:-}
 FREE_CMD=${PATHB_D_PORTFREE_CMD:-}
+REPARK_CMD=${PATHB_D_REPARK_CMD:-}
 
 # Pre-compute sender comm name ONCE (zero forks per tick).
 if [ -n "${PATHB_D_SENDER_COMM:-}" ]; then
@@ -96,12 +102,16 @@ SENDER_PID=""
 BRIDGE_PID=""
 KNOBS_PID=""
 ORACLE_DONE=0
-WHEEL_DONE=0
+WHEEL_READY=0
+WHEEL_STATE=init
+WHEEL_RETRY_AT=0
+WHEEL_CHECK_AT=0
 PREPARED=0
 SOCK_READY=0
 EV_READY=0
 DISC_AT=0
 EV_AT=0
+REPARK_AT=0
 S_ALIVE=0
 S_CONN=0; S_READY=0; S_BOUND=0; S_AU=0; S_OUT=0; S_MS=0
 SESSION_ACTIVE=0
@@ -181,7 +191,7 @@ paused(){ [ -f "$PAUSEF" ]; }
 # Atomic write, only when a field actually changed (avoids 5 writes/s while idle).
 state_write(){
   _pstr="no"; paused && _pstr="yes"
-  _line="state=$ST since_ms=$ST_SINCE started_ms=$STARTED reason=$ST_REASON port=${PORT:--} bound=$S_BOUND conn=$S_CONN ready=$S_READY au=$S_AU out=$S_OUT paused=$_pstr sender=${SENDER_PID:--}"
+  _line="state=$ST since_ms=$ST_SINCE started_ms=$STARTED reason=$ST_REASON port=${PORT:--} bound=$S_BOUND conn=$S_CONN ready=$S_READY au=$S_AU out=$S_OUT paused=$_pstr wheel=${WHEEL_STATE:-init} sender=${SENDER_PID:--}"
   [ "$_line" = "$LAST_STATE_LINE" ] && [ -r "$STATE" ] && return 0
   LAST_STATE_LINE=$_line
   printf '%s\n' "$_line" >"$STATE.tmp.$$" 2>/dev/null \
@@ -674,10 +684,12 @@ release(){  # <reason> -> 0 only when the cluster is genuinely back with the nav
 settle(){  # <reason-if-fine> <release-rc>
   read_sender
   if [ "${2:-1}" != "0" ]; then
+    RETRY_AT=$(( $(now_ms) + 5000 ))
     set_state DEGRADED "hand-back-failed"
     return 1
   fi
   if [ "${S_BOUND:-0}" != "0" ]; then
+    RETRY_AT=$(( $(now_ms) + 5000 ))
     set_state DEGRADED "still-hold-port"
     return 1
   fi
@@ -730,6 +742,90 @@ knobs_once(){   # once per carplay process -- writes /dev/shm/mib3shim.cfg (ZERO
   log "prepare: wrote $_cfg for carplay pid $_cp (zero ptrace; ${CLUSTER_W}x${CLUSTER_H} gate=1 enabled=$MIB3_STATE_ENABLED add=$MIB3_CFG_ADD mode=$MIB3_STATE_MODE eta=$MIB3_STATE_ETA MIB3_SHIM_VA_INITIAL=$MIB3_CFG_VI ppid=on MIB3_SHIM_NAVTEXT=$MIB3_CFG_NAVTEXT)"
 }
 
+wheel_script(){
+  if [ -n "$WHEEL_SH" ]; then printf '%s' "$WHEEL_SH"; return 0; fi
+  if [ -f "$HERE/wheel_zoom.sh" ]; then printf '%s' "$HERE/wheel_zoom.sh"; return 0; fi
+  if [ -f /tmp/kit/wheel_zoom.sh ]; then printf '%s' /tmp/kit/wheel_zoom.sh; return 0; fi
+  return 1
+}
+
+wheel_pid_alive(){
+  _wp=""
+  [ -r "$WHEEL_PIDF" ] && read -r _wp <"$WHEEL_PIDF" 2>/dev/null || _wp=""
+  case "${_wp:-}" in ''|*[!0-9]*) return 1 ;; esac
+  kill -0 "$_wp" 2>/dev/null || return 1
+  if [ -r "/proc/$_wp/comm" ]; then
+    [ "$(proc_comm "$_wp")" = "mib3wheel" ] || return 1
+  fi
+  return 0
+}
+
+wheel_tick(){   # keep the steering-wheel zoom watcher alive; fail loudly, retry
+  _wnow=$(now_ms)
+  if [ "$WHEEL_READY" = "1" ]; then
+    if [ $(( _wnow - WHEEL_CHECK_AT )) -lt "$WHEEL_CHECK_MS" ]; then return 0; fi
+    WHEEL_CHECK_AT=$_wnow
+    if wheel_pid_alive; then return 0; fi
+    WHEEL_READY=0; WHEEL_STATE=lost
+    log "wheel: watcher is no longer running -- restarting"
+    WHEEL_RETRY_AT=0
+  fi
+  if [ "$_wnow" -lt "${WHEEL_RETRY_AT:-0}" ]; then return 1; fi
+  if ! _wz=$(wheel_script); then
+    WHEEL_STATE=missing
+    if [ "${WHEEL_LAST_ERR:-}" != "missing" ]; then
+      log "wheel: wheel_zoom.sh not found -- retrying"
+      WHEEL_LAST_ERR=missing
+    fi
+    WHEEL_RETRY_AT=$(( _wnow + WHEEL_RETRY_MS ))
+    return 1
+  fi
+  sh "$_wz" labels >/dev/null 2>&1
+  _wout=$(sh "$_wz" start 2>&1); _wrc=$?
+  if [ "$_wrc" = "0" ] && wheel_pid_alive; then
+    WHEEL_READY=1; WHEEL_STATE=ready; WHEEL_CHECK_AT=$(now_ms); WHEEL_LAST_ERR=""
+    _wpid=""; [ -r "$WHEEL_PIDF" ] && read -r _wpid <"$WHEEL_PIDF" 2>/dev/null || true
+    log "wheel: watcher ready (pid ${_wpid:-?})"
+    return 0
+  fi
+  WHEEL_READY=0; WHEEL_STATE=failed
+  _werr=$(printf '%s' "$_wout" | tr '\n' ' ' | cut -c1-160)
+  if [ "${WHEEL_LAST_ERR:-}" != "$_werr" ]; then
+    log "wheel: start failed rc=$_wrc (${_werr:-no output}) -- retrying in ${WHEEL_RETRY_MS}ms"
+    WHEEL_LAST_ERR=$_werr
+  fi
+  WHEEL_RETRY_AT=$(( _wnow + WHEEL_RETRY_MS ))
+  return 1
+}
+
+repark_tick(){   # ACTIVE: re-assert the nav-element park if the engine re-created it
+  [ "$ST" = "ACTIVE" ] || return 0
+  if [ "$BENCH" = "1" ] && [ -z "$REPARK_CMD" ]; then return 0; fi
+  _rnow=$(now_ms)
+  [ $(( _rnow - ${REPARK_AT:-0} )) -ge "$REPARK_MS" ] || return 0
+  REPARK_AT=$_rnow
+  if [ -n "$REPARK_CMD" ]; then
+    _rout=$(sh -c "$REPARK_CMD" 2>&1); _rrc=$?
+  else
+    case "${PORT:-}" in
+      ''|*[!0-9]*) return 0 ;;
+    esac
+    _rout=$(MIB3_DLV_SPORT="$PORT" MIB3_DLV_W="$CLUSTER_W" MIB3_DLV_H="$CLUSTER_H" \
+      MIB3_DLV_STICK="$RAM" MIB3_DLV_ORACLE="$ORACLE_ENABLE" \
+      sh "$DELIVER" handover repark 2>&1); _rrc=$?
+  fi
+  [ -n "$_rout" ] && printf '%s\n' "$_rout" >>"$DELAYLOG" 2>/dev/null
+  if [ "$_rrc" != "0" ]; then
+    log "ACTIVE: repark check failed rc=$_rrc"
+    return 1
+  fi
+  case "$_rout" in
+    *"REPARK: nav element appeared"*)
+      log "ACTIVE: nav element was re-created -- re-parked" ;;
+  esac
+  return 0
+}
+
 prepare_tick(){   # idempotent, cheap; SMACK runs BEFORE starting bridge/sender
   if [ "$PREPARED" = "0" ]; then
     if [ "$BENCH" = "1" ] || smack_open; then PREPARED=1; fi
@@ -756,15 +852,9 @@ prepare_tick(){   # idempotent, cheap; SMACK runs BEFORE starting bridge/sender
         ORACLE_DONE=1; log "prepare: oracle up (PATHB_ORACLE=1 diagnostics)"
       fi
     fi
-    if [ "$WHEEL_DONE" = "0" ]; then
-      _wz=$HERE/wheel_zoom.sh
-      [ -f "$_wz" ] || _wz=/tmp/kit/wheel_zoom.sh
-      if [ -f "$_wz" ]; then
-        sh "$_wz" labels >/dev/null 2>&1
-        sh "$_wz" start >/dev/null 2>&1
-        WHEEL_DONE=1
-      fi
-    fi
+  fi
+  if [ "$BENCH" != "1" ] || [ -n "$WHEEL_SH" ]; then
+    wheel_tick || true
   fi
   # Label + chmod $SOCK once per newly created sender socket (SOCK_READY resets
   # in sender_start whenever the sender restarts!).
@@ -829,12 +919,17 @@ do_tick(){
           settle "operator-release" "$_r"
           ;;
         resume*)
+          if [ "$ST" = "DEGRADED" ] && ! paused; then
+            log "cmd: operator resume (clearing DEGRADED via release retry)"
+            release "resume-recover"; _rr=$?
+            settle "resume-recover" "$_rr" || true
+          fi
           if [ "$ST" = "IDLE" ] && ! paused \
-             && { [ "$SESSION_ACTIVE" = "1" ] || [ "${S_CONN:-0}" != "0" ]; }; then
+             && { [ "$SESSION_ACTIVE" = "1" ] || [ "${S_CONN:-0}" != "0" ] || [ "${S_BOUND:-0}" != "0" ]; }; then
             log "cmd: operator resume (active session present -- taking cluster)"
             NEED_TAKEOVER=1
           else
-            log "cmd: operator resume (st=$ST session=$SESSION_ACTIVE conn=${S_CONN:-0} -- waiting for session)"
+            log "cmd: operator resume (st=$ST session=$SESSION_ACTIVE conn=${S_CONN:-0} paused=$(paused && echo yes || echo no) -- waiting for session)"
           fi
           ;;
         *) log "cmd: unknown '$_cmd' -- ignored" ;;
@@ -888,6 +983,7 @@ do_tick(){
         settle "recovered" "$_r"
       fi ;;
   esac
+  repark_tick || true
   state_write
 }
 
@@ -897,11 +993,10 @@ shutdown_clean(){
   [ "${S_BOUND:-0}" != "0" ] && release "daemon-stop"
   sender_stop
   bridge_stop
+  if [ "$BENCH" != "1" ] || [ -n "$WHEEL_SH" ]; then
+    if _wz=$(wheel_script); then sh "$_wz" stop >/dev/null 2>&1 || true; fi
+  fi
   if [ "$BENCH" != "1" ]; then
-    if [ "$WHEEL_DONE" = "1" ]; then
-      _wz=$HERE/wheel_zoom.sh; [ -f "$_wz" ] || _wz=/tmp/kit/wheel_zoom.sh
-      [ -f "$_wz" ] && sh "$_wz" stop >/dev/null 2>&1 || true
-    fi
     if [ "$ORACLE_DONE" = "1" ] && [ -f "$DELIVER" ]; then
       sh "$DELIVER" oracle stop >/dev/null 2>&1 || true
     fi

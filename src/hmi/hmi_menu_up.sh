@@ -32,6 +32,42 @@ mlog() {
   return 0
 }
 
+# ---- start the persistent mode watcher FIRST --------------------------------
+# It has no dependency on the HMI agent or the JVM.  Starting it before the
+# attach loop means a slow/unavailable HMI can never leave the Cluster-map
+# toggle inert.
+W=carplay_mode_watch.sh
+start_watcher() {
+  for f in mib3_env.sh mib3_host.py "$W"; do
+    if [ ! -f "$SRC/$f" ]; then mlog "menu: watcher helper missing: $SRC/$f"; return 1; fi
+    cp -f "$SRC/$f" "$HL/$f" 2>/dev/null || { mlog "menu: cannot copy $SRC/$f"; return 1; }
+  done
+  chmod 644 "$HL/mib3_env.sh" "$HL/mib3_host.py" 2>/dev/null || true
+  chmod 755 "$HL/$W" 2>/dev/null || true
+  RUN=0
+  for d in /proc/[0-9]*; do
+    [ -r "$d/cmdline" ] || continue
+    c=$(tr "\0" " " < "$d/cmdline" 2>/dev/null)
+    case "$c" in *"/dev/shm/hmilive/$W"*) RUN=1 ;; esac
+  done
+  if [ "$RUN" = 1 ]; then mlog "menu: watcher already running"; return 0; fi
+  /bin/busybox start-stop-daemon --start --background --make-pidfile \
+    --pidfile "$HL/carplay_mode_watch.pid" --exec /bin/sh -- "$HL/$W" >/dev/null 2>&1
+  _i=0; _wpid=""
+  while [ "$_i" -lt 10 ]; do
+    _wpid=""; [ -r "$HL/carplay_mode_watch.pid" ] && read -r _wpid <"$HL/carplay_mode_watch.pid" 2>/dev/null || _wpid=""
+    if [ -n "$_wpid" ] && kill -0 "$_wpid" 2>/dev/null; then
+      mlog "menu: watcher started (pid $_wpid)"
+      return 0
+    fi
+    usleep 50000 2>/dev/null || sleep 0.05 2>/dev/null || break
+    _i=$(( _i + 1 ))
+  done
+  mlog "menu: watcher FAILED to start -- see $HL/carplay_mode_apply.log"
+  return 1
+}
+start_watcher || true
+
 # ---- find the HMI JVM (de.vw.mib.MIBMain) ----------------------------------
 HMI_PID=""
 i=0
@@ -104,24 +140,5 @@ else
   fi
 fi
 
-# ---- start the persistent mode watcher (once) ------------------------------
-W=carplay_mode_watch.sh
-cp -f "$SRC/mib3_env.sh" "$HL/mib3_env.sh" 2>/dev/null || true
-chmod 644 "$HL/mib3_env.sh" 2>/dev/null || true
-RUN=0
-for d in /proc/[0-9]*; do
-  [ -r "$d/cmdline" ] || continue
-  c=$(tr "\0" " " < "$d/cmdline" 2>/dev/null)
-  case "$c" in "/bin/sh /dev/shm/hmilive/$W"*) RUN=1 ;; esac
-done
-if [ "$RUN" = 0 ]; then
-  cp -f "$SRC/$W" "$HL/$W" 2>/dev/null
-  chmod 755 "$HL/$W" 2>/dev/null
-  /bin/busybox start-stop-daemon --start --background --make-pidfile \
-    --pidfile "$HL/carplay_mode_watch.pid" --exec /bin/sh -- "$HL/$W" >/dev/null 2>&1
-  mlog "menu: watcher started"
-else
-  mlog "menu: watcher already running"
-fi
 mlog "menu: up"
 exit 0
