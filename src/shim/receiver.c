@@ -4,15 +4,6 @@
  *                    idle keepalive forwarder, and Seam 2
  *                    (AirPlayReceiverSessionSetup).
  *
- * BUG #6 & #7 FIXES:
- *   - receiver_thread is spawned detached (zero ~8 MB stack leaks per reconnect)
- *   - receiverContext is always freed, including when listener is superseded
- *   - listenerDescriptor ownership is serialized by listener_lock so a closed
- *     fd can NEVER be double-closed after carplay reuses the fd number
- *   - all per-session timers, keepalive state, and SPS/PPS buffers live inside
- *     receiverContext so overlapping reconnect threads never stomp each other
- *   - bodyBuffer growth drops the pointless memcpy of previous frame garbage
- *   - MIB3_SHIM_PORT supports a comma-separated port chain (default 5000,6031,0)
  * ==========================================================================*/
 #include "receiver.h"
 #include "advert.h"
