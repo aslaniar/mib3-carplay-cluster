@@ -61,7 +61,8 @@ Open `Vehicle → Settings → Instrument cluster`. You will see a new section l
 
 CarPlay already supports a second, simpler display for the instrument cluster,
 but the head unit never asks the phone for it. This mod makes the head unit
-advertise that display, receives the phone's cluster video, and feeds it to theinstrument cluster in place of the car's own map. It also hides the car's
+advertise that display, receives the phone's cluster video, and feeds it to the
+instrument cluster in place of the car's own map. It also hides the car's
 navigation text so it doesn't draw over the CarPlay map.
 
 ```text
@@ -76,10 +77,9 @@ carplay + mib3shim.so
   ▼                                     │ bind / unbind
 pathb_daemon.sh ── park / hand-back ──► multi-screen-server
   ▲
-  │ config, pause / release / resume
-Carplay Settings
+  └── config, pause / release / resume ── Carplay Settings
 
-Steering wheel ──► mib3shim.so (zoom)
+steering wheel ──► mib3wheel ── zoom ──► mib3shim.so
 ```
 
 ## Repo layout
