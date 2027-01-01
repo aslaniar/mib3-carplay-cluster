@@ -1,0 +1,14 @@
+{
+  "Created-By" : "UMC-V0.7.1",
+  "Type" : "script",
+  "Scripts" : [
+    {
+      "Path" : "post-script/post_init_main.sh",
+      "Length" : "206",
+      "CheckSumSize" : 524288,
+      "CheckSum" : [
+        "e3564022042fc6dfe47a770e220c88b40c0b34c503ae9304f446eeb37a7bee4f"
+      ]
+    }
+  ]
+}

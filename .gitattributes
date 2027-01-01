@@ -1,0 +1,2 @@
+# Preserve exact bytes in the LG platform bundle (signed/checksummed carrier files and script line endings).
+installer/LG/** -text

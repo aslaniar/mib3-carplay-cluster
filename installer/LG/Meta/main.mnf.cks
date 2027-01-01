@@ -1,0 +1,19 @@
+{
+  "Manifest" : "1.0.0",
+  "PackageChecksumList" : [ {
+    "PackageName" : "DeviceRelease_940.MAIN",
+    "PackageVersion" : "1.940.2",
+    "CheckSum" : [ "80df876d9d2540877e86aa2f0a22e33511bf03148287b8886d077228bc9c7af8" ],
+    "CheckSumSize" : 524288
+  }, {
+    "PackageName" : "MIB3OI_POST_SCRIPT",
+    "PackageVersion" : "1.940.2",
+    "CheckSum" : [ "dafdfb8e73cc9440bc25a9041b72d2da0d133b076be6cde17f6e3c5064689aa7" ],
+    "CheckSumSize" : 524288
+  }, {
+    "PackageName" : "MIB3OI_POST_SCRIPT.POST_SCRIPT.script_installer",
+    "PackageVersion" : "1.940.2",
+    "CheckSum" : [ "334a75856c0434dc1d8a234c12cbe62961d11146be8873eb64e948857d672baf" ],
+    "CheckSumSize" : 524288
+  } ]
+}

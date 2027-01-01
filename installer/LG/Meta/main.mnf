@@ -1,0 +1,20 @@
+{
+  "Created-By" : "UMC-V0.7.1",
+  "Manifest" : "1.0.0",
+  "PackageName" : "DeviceRelease_940.MAIN",
+  "PackageType" : "main",
+  "Release" : "MOI3_EU_SE_E9400L",
+  "PackageVersion" : "1.940.2",
+  "MUVersion" : "Y940",
+  "CheckIfNotEqual" : true,
+  "CheckAllUpdates" : true,
+  "Variant" : [
+    "FM3-*-*-*-*-*-LG"
+  ],
+  "Includes" : [
+    {
+      "PackageName" : "MIB3OI_POST_SCRIPT",
+      "PackageVersion" : "1.940.2"
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "Created-By" : "UMC-V0.7.1",
+  "Manifest" : "1.0.0",
+  "PackageName" : "MIB3OI_POST_SCRIPT.POST_SCRIPT.script_installer",
+  "PackageType" : "module",
+  "PackageVersion" : "1.940.2",
+  "HWIndex" : [
+    {
+      "Index" : "21",
+      "InstallerFile" : "MIB3OI_POST_SCRIPT.POST_SCRIPT_2023313-1121/21/script_installer_installer.txt",
+      "ModuleVersion" : "1.940.2",
+      "CheckSum" : [
+        "bb5acf16a427f3bd87e94a365bb7c90fdd14adef793a2f58c4bf0b5195139d85"
+      ],
+      "CheckSumSize" : 524288
+    },
+    {
+      "Index" : "31",
+      "InstallerFile" : "MIB3OI_POST_SCRIPT.POST_SCRIPT_2023313-1121/21/script_installer_installer.txt",
+      "ModuleVersion" : "1.940.2",
+      "CheckSum" : [
+        "bb5acf16a427f3bd87e94a365bb7c90fdd14adef793a2f58c4bf0b5195139d85"
+      ],
+      "CheckSumSize" : 524288
+    }
+  ]
+}

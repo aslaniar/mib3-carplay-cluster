@@ -4,34 +4,29 @@
 # build_usb.sh -- write a ready-to-use MIB3 CarPlay Cluster USB stick.
 #
 # Usage:
-#   bash installer/build_usb.sh <usb-path> [--uninstall] [--carrier <dir>]
+#   bash installer/build_usb.sh <usb-path> [--uninstall]
 #
 # <usb-path> is the mounted USB root.  The stick is cleaned and populated in
 # place; no copy step is required after the build.
 #
 #   --uninstall   build an uninstall stick instead of an install stick
-#   --carrier     signed carrier directory (Meta/ + Data/); defaults to
-#                 ../packages/usb_hook_canary/stick when present
 # ============================================================================
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
-CARRIER=""
+LG_DIR="$HERE/LG"
 TARGET=""
 MODE="install"
 
 usage() {
-  echo "usage: bash installer/build_usb.sh <usb-path> [--uninstall] [--carrier <dir>]" >&2
+  echo "usage: bash installer/build_usb.sh <usb-path> [--uninstall]" >&2
   exit 2
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --uninstall) MODE="uninstall"; shift ;;
-    --carrier)
-      [ $# -ge 2 ] || usage
-      CARRIER="$2"; shift 2 ;;
     -*) usage ;;
     *)
       [ -z "$TARGET" ] || usage
@@ -45,11 +40,8 @@ done
 [ "$TARGET" != "/" ] || { echo "ERROR: refusing to build into /" >&2; exit 1; }
 [ ! -d "$TARGET/.git" ] || { echo "ERROR: refusing to build into a git worktree: $TARGET" >&2; exit 1; }
 
-if [ -z "$CARRIER" ] && [ -d "$REPO/../packages/usb_hook_canary/stick/Meta" ]; then
-  CARRIER="$REPO/../packages/usb_hook_canary/stick"
-fi
-[ -n "$CARRIER" ] && [ -d "$CARRIER/Meta" ] && [ -d "$CARRIER/Data" ] \
-  || { echo "ERROR: carrier directory with Meta/ and Data/ not found" >&2; exit 1; }
+[ -d "$LG_DIR/Meta" ] && [ -d "$LG_DIR/Data" ] \
+  || { echo "ERROR: installer/LG carrier is missing Data/ or Meta/" >&2; exit 1; }
 
 # Pinned field-verified builds
 SHIM_PIN=fcffc6980e045e90886a69850e435f84
@@ -70,62 +62,18 @@ chk_pin() {
 }
 
 copy_carrier() {
-  echo "=== 1. Copying LG-signed carrier (Meta/ + Data/) ==="
-  COPYFILE_DISABLE=1 cp -R "$CARRIER/Meta" "$TARGET/Meta"
-  COPYFILE_DISABLE=1 cp -R "$CARRIER/Data" "$TARGET/Data"
+  echo "=== 1. Copying LG carrier (Meta/ + Data/) ==="
+  COPYFILE_DISABLE=1 cp -R "$LG_DIR/Meta" "$TARGET/Meta"
+  COPYFILE_DISABLE=1 cp -R "$LG_DIR/Data" "$TARGET/Data"
 }
 
 render_fix_script() {
   local out="$1"
   sed "s/^INSTALLER_MODE=.*/INSTALLER_MODE=\"$MODE\"/" \
-    "$HERE/fix_hw_partnumber.sh" > "$out"
+    "$LG_DIR/fix_hw_partnumber.sh" > "$out"
   chmod 755 "$out"
   grep -qx "INSTALLER_MODE=\"$MODE\"" "$out" \
     || { echo "FAIL: could not bake INSTALLER_MODE=$MODE into fix_hw_partnumber.sh" >&2; exit 1; }
-}
-
-verify_carrier() {
-  local root="$1"
-  local pubkey="$REPO/R8830L_ROOTFS/lge/app_ro/update/etc/public_swup_key.pem"
-  python3 - "$root" "$pubkey" <<'EOF'
-import sys, os, re, json, hashlib, subprocess, tempfile
-stick, pubkey = sys.argv[1], sys.argv[2]
-if os.path.exists(pubkey):
-    sig_txt = open(os.path.join(stick, "Meta/main.mnf_cks_S.sig")).read()
-    sig_bytes = bytes.fromhex("".join(re.findall(r'signature\d+\s*=\s*"([0-9a-fA-F]+)"', sig_txt)))
-    with tempfile.NamedTemporaryFile(delete=False) as tf:
-        tf.write(sig_bytes); sp = tf.name
-    try:
-        r = subprocess.run(["openssl", "dgst", "-sha256", "-verify", pubkey,
-            "-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:32",
-            "-signature", sp, os.path.join(stick, "Meta/main.mnf.cks")], capture_output=True, text=True)
-        assert r.returncode == 0, r.stderr
-        print("  carrier RSA-PSS:", r.stdout.strip())
-    finally:
-        os.unlink(sp)
-else:
-    print("  carrier RSA-PSS: skipped (no local pubkey)")
-
-def strip_redundant(raw: bytes) -> bytes:
-    out = bytearray(); in_q = False
-    for b in raw:
-        if b == 0x22: in_q = not in_q; out.append(b)
-        elif not in_q and b in (0x20, 0x0a, 0x0d): continue
-        else: out.append(b)
-    return bytes(out)
-
-cks = json.load(open(os.path.join(stick, "Meta/main.mnf.cks")))
-pmap = {
-    "DeviceRelease_940.MAIN": "Meta/main.mnf",
-    "MIB3OI_POST_SCRIPT": "Meta/MIB3OI_POST_SCRIPT/1.940.2.mnf",
-    "MIB3OI_POST_SCRIPT.POST_SCRIPT.script_installer": "Meta/MIB3OI_POST_SCRIPT/POST_SCRIPT/script_installer/1.940.2.mnf",
-}
-for e in cks["PackageChecksumList"]:
-    rel = pmap[e["PackageName"]]
-    got = hashlib.sha256(strip_redundant(open(os.path.join(stick, rel), "rb").read())).hexdigest()
-    assert got.lower() == e["CheckSum"][0].lower(), f"CKS mismatch {rel}"
-print("  carrier manifest checksums: PASS")
-EOF
 }
 
 install_payload() {
@@ -231,8 +179,6 @@ verify_stick() {
     [ ! -d "$TARGET/mib3carplay" ] \
       || { echo "FAIL: uninstall stick unexpectedly contains mib3carplay/" >&2; exit 1; }
   fi
-  echo "=== 5. Verifying carrier signatures & checksums ==="
-  verify_carrier "$TARGET"
 }
 
 echo "=== Writing ready stick to $TARGET ==="

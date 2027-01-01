@@ -1,0 +1,19 @@
+{
+  "Created-By" : "UMC-V0.7.1",
+  "Manifest" : "1.0.0",
+  "PackageName" : "MIB3OI_POST_SCRIPT",
+  "PackageType" : "device",
+  "PackageVersion" : "1.940.2",
+  "DeviceRelease" : "0065",
+  "Installer" : [
+    {
+      "Type" : "scriptinstaller"
+    }
+  ],
+  "Includes" : [
+    {
+      "PackageName" : "MIB3OI_POST_SCRIPT.POST_SCRIPT.script_installer",
+      "PackageVersion" : "1.940.2"
+    }
+  ]
+}

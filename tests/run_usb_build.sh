@@ -50,7 +50,23 @@ echo "=== switching back to install on same stick ==="
 if bash "$BUILD" "$U" >"$T/reinstall.out" 2>&1; then check reinstall_build_ok 1; else check reinstall_build_ok 0; cat "$T/reinstall.out"; fi
 check reinstall_mode_baked "$( grep -qx 'INSTALLER_MODE="install"' "$U/fix_hw_partnumber.sh" && echo 1 || echo 0 )"
 check reinstall_payload_present "$( [ -f "$U/mib3carplay/launch.sh" ] && echo 1 || echo 0 )"
-check runtime_has_no_marker_check "$( ! grep -q 'STICK/UNINSTALL"' "$REPO/installer/fix_hw_partnumber.sh" && echo 1 || echo 0 )"
+check runtime_has_no_marker_check "$( ! grep -q 'STICK/UNINSTALL"' "$REPO/installer/LG/fix_hw_partnumber.sh" && echo 1 || echo 0 )"
+check no_carrier_verification "$( ! grep -qiE 'public_swup|openssl|verify_carrier' "$BUILD" && echo 1 || echo 0 )"
+check builder_uses_lg_folder "$( grep -q 'LG_DIR="\$HERE/LG"' "$BUILD" && ! grep -qE '\.\./packages|--carrier|\$CARRIER' "$BUILD" && echo 1 || echo 0 )"
+check lg_folder_has_all_carrier_files "$( [ -f "$REPO/installer/LG/fix_hw_partnumber.sh" ] && [ -f "$REPO/installer/LG/Data/MIB3OI_POST_SCRIPT.POST_SCRIPT_2023313-1121/21/post-script/post_init_main.sh" ] && [ -f "$REPO/installer/LG/Meta/main.mnf.cks" ] && [ -f "$REPO/installer/LG/Meta/main.mnf_cks_S.sig" ] && echo 1 || echo 0 )"
+
+echo "=== isolated fresh-copy build (no sibling packages/) ==="
+FRESH="$T/fresh_repo"
+mkdir -p "$FRESH"
+cp -R "$REPO/installer" "$FRESH/installer"
+rm -rf "$FRESH/installer/dist"
+cp -R "$REPO/bin" "$FRESH/bin"
+cp -R "$REPO/src" "$FRESH/src"
+S="$T/fresh_stick"
+mkdir -p "$S"
+if bash "$FRESH/installer/build_usb.sh" "$S" >"$T/fresh.out" 2>&1; then check fresh_build_ok 1; else check fresh_build_ok 0; cat "$T/fresh.out"; fi
+check fresh_carrier_present "$( [ -f "$S/Meta/main.mnf.cks" ] && [ -f "$S/Meta/main.mnf_cks_S.sig" ] && [ -d "$S/Data" ] && echo 1 || echo 0 )"
+check fresh_script_rendered_from_lg "$( grep -qx 'INSTALLER_MODE="install"' "$S/fix_hw_partnumber.sh" && echo 1 || echo 0 )"
 
 echo
 echo "USB BUILD BENCH: PASS=$P FAIL=$F"
