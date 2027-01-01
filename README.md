@@ -21,6 +21,8 @@ R9410L. This mod has dynamic discovery of any necessary components and *should* 
 You need a single-partition MBR/FAT32 USB stick.
 
 ```sh
+git clone https://github.com/aslaniar/mib3-carplay-cluster.git
+cd mib3-carplay-cluster
 bash installer/build_usb.sh /path/to/usb
 ```
 
@@ -41,6 +43,7 @@ Once Developer Mode is enabled:
 To uninstall, build an uninstall stick and run it through the same Service Mode update flow:
 
 ```sh
+cd mib3-carplay-cluster
 bash installer/build_usb.sh /path/to/usb --uninstall
 ```
 
