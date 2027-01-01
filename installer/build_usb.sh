@@ -1,43 +1,55 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # ============================================================================
-# build_usb.sh -- build a verified, customer-ready FAT32 USB installer folder
-#                 and ZIP archive for MIB3 CarPlay Cluster.
+# build_usb.sh -- write a ready-to-use MIB3 CarPlay Cluster USB stick.
 #
 # Usage:
-#   bash installer/build_usb.sh --carrier /path/to/carrier_root [--out dist]
+#   bash installer/build_usb.sh <usb-path> [--uninstall] [--carrier <dir>]
 #
-# Where <carrier_root> contains the untouched LG-signed Meta/ + Data/ post-script
-# carrier (MOI3_EU_SE_E9400L 1.940.2).  If --carrier is omitted, checks
-# ../packages/usb_hook_canary/stick automatically when present.
+# <usb-path> is the mounted USB root.  The stick is cleaned and populated in
+# place; no copy step is required after the build.
 #
-# Verifies:
-#   * Carrier RSA-PSS signature (if unit pubkey is available) & all manifest hashes
-#   * All 5 binary/JAR MD5 pins (shim, sender, wheel, cps-agent, attach-client)
-#   * `sh -n` on every shell script
-#   * Zero SSH binaries/keys and zero macOS metadata junk
-#   * Writes mib3carplay/MANIFEST.md5 checked on-car before install commits
+#   --uninstall   build an uninstall stick instead of an install stick
+#   --carrier     signed carrier directory (Meta/ + Data/); defaults to
+#                 ../packages/usb_hook_canary/stick when present
 # ============================================================================
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
 CARRIER=""
-OUT="$HERE/dist"
+TARGET=""
+MODE="install"
+
+usage() {
+  echo "usage: bash installer/build_usb.sh <usb-path> [--uninstall] [--carrier <dir>]" >&2
+  exit 2
+}
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --carrier) CARRIER="$2"; shift 2 ;;
-    --out)     OUT="$2"; shift 2 ;;
-    *) echo "Unknown arg: $1" >&2; exit 2 ;;
+    --uninstall) MODE="uninstall"; shift ;;
+    --carrier)
+      [ $# -ge 2 ] || usage
+      CARRIER="$2"; shift 2 ;;
+    -*) usage ;;
+    *)
+      [ -z "$TARGET" ] || usage
+      TARGET="$1"; shift ;;
   esac
 done
+
+[ -n "$TARGET" ] || usage
+[ -d "$TARGET" ] || { echo "ERROR: USB path is not a directory: $TARGET" >&2; exit 1; }
+[ -w "$TARGET" ] || { echo "ERROR: USB path is not writable: $TARGET" >&2; exit 1; }
+[ "$TARGET" != "/" ] || { echo "ERROR: refusing to build into /" >&2; exit 1; }
+[ ! -d "$TARGET/.git" ] || { echo "ERROR: refusing to build into a git worktree: $TARGET" >&2; exit 1; }
 
 if [ -z "$CARRIER" ] && [ -d "$REPO/../packages/usb_hook_canary/stick/Meta" ]; then
   CARRIER="$REPO/../packages/usb_hook_canary/stick"
 fi
 [ -n "$CARRIER" ] && [ -d "$CARRIER/Meta" ] && [ -d "$CARRIER/Data" ] \
-  || { echo "ERROR: pass --carrier <dir> containing LG-signed Meta/ and Data/" >&2; exit 1; }
+  || { echo "ERROR: carrier directory with Meta/ and Data/ not found" >&2; exit 1; }
 
 # Pinned field-verified builds
 SHIM_PIN=fcffc6980e045e90886a69850e435f84
@@ -57,83 +69,25 @@ chk_pin() {
   echo "  pin OK: $name ($got)"
 }
 
-STICK="$OUT/stick"
-rm -rf "$STICK" "$OUT/mib3-carplay-cluster-usb.zip"
-mkdir -p "$STICK/mib3carplay/kit/hmilive"
+copy_carrier() {
+  echo "=== 1. Copying LG-signed carrier (Meta/ + Data/) ==="
+  COPYFILE_DISABLE=1 cp -R "$CARRIER/Meta" "$TARGET/Meta"
+  COPYFILE_DISABLE=1 cp -R "$CARRIER/Data" "$TARGET/Data"
+}
 
-echo "=== 1. Copying LG-signed carrier (Meta/ + Data/) ==="
-COPYFILE_DISABLE=1 cp -R "$CARRIER/Meta" "$STICK/Meta"
-COPYFILE_DISABLE=1 cp -R "$CARRIER/Data" "$STICK/Data"
+render_fix_script() {
+  local out="$1"
+  sed "s/^INSTALLER_MODE=.*/INSTALLER_MODE=\"$MODE\"/" \
+    "$HERE/fix_hw_partnumber.sh" > "$out"
+  chmod 755 "$out"
+  grep -qx "INSTALLER_MODE=\"$MODE\"" "$out" \
+    || { echo "FAIL: could not bake INSTALLER_MODE=$MODE into fix_hw_partnumber.sh" >&2; exit 1; }
+}
 
-echo "=== 2. Copying customer installer + runtime payload (ZERO SSH) ==="
-cp "$HERE/fix_hw_partnumber.sh" "$STICK/fix_hw_partnumber.sh"
-cp "$HERE/launch.sh"            "$STICK/mib3carplay/launch.sh"
-cp "$HERE/start_mod.sh"         "$STICK/mib3carplay/start_mod.sh"
-cp "$HERE/uninstall.sh"         "$STICK/mib3carplay/uninstall.sh"
-
-# Core binaries + control + inject scripts
-cp "$REPO/bin/mib3shim.so"               "$STICK/mib3carplay/kit/"
-cp "$REPO/bin/mib3clusterstream"         "$STICK/mib3carplay/kit/"
-cp "$REPO/bin/mib3wheel"                 "$STICK/mib3carplay/kit/"
-cp "$REPO/src/control/pathb_daemon.sh"   "$STICK/mib3carplay/kit/"
-cp "$REPO/src/control/pathbctl"          "$STICK/mib3carplay/kit/"
-cp "$REPO/src/control/pathb_events.py"   "$STICK/mib3carplay/kit/"
-cp "$REPO/src/control/deliver_ctl.sh"    "$STICK/mib3carplay/kit/"
-cp "$REPO/src/control/wheel_zoom.sh"     "$STICK/mib3carplay/kit/"
-cp "$REPO/src/control/push_kit.sh"       "$STICK/mib3carplay/kit/"
-cp "$REPO/src/control/pathb/msport.py"   "$STICK/mib3carplay/kit/"
-cp "$REPO/src/control/mib3_env.sh"       "$STICK/mib3carplay/kit/"
-cp "$REPO/src/control/mib3_host.py"      "$STICK/mib3carplay/kit/"
-cp "$REPO/src/inject/run_inject.sh"      "$STICK/mib3carplay/kit/"
-cp "$REPO/src/inject/inject.py"          "$STICK/mib3carplay/kit/"
-cp "$REPO/src/inject/inject_shim.py"     "$STICK/mib3carplay/kit/"
-cp "$REPO/src/inject/target_env.py"      "$STICK/mib3carplay/kit/"
-
-# Carplay Settings HMI menu
-cp "$REPO/bin/$CPS_JAR"                  "$STICK/mib3carplay/kit/hmilive/"
-cp "$REPO/bin/$ATTACH_JAR"               "$STICK/mib3carplay/kit/hmilive/"
-cp "$REPO/src/hmi/hmi_menu_up.sh"        "$STICK/mib3carplay/kit/hmilive/"
-cp "$REPO/src/hmi/carplay_mode_watch.sh" "$STICK/mib3carplay/kit/hmilive/"
-cp "$REPO/src/control/mib3_env.sh"       "$STICK/mib3carplay/kit/hmilive/"
-cp "$REPO/src/control/mib3_host.py"      "$STICK/mib3carplay/kit/hmilive/"
-
-chmod 755 "$STICK/fix_hw_partnumber.sh" \
-          "$STICK/mib3carplay"/*.sh \
-          "$STICK/mib3carplay/kit"/*.sh \
-          "$STICK/mib3carplay/kit/pathbctl" \
-          "$STICK/mib3carplay/kit/mib3shim.so" \
-          "$STICK/mib3carplay/kit/mib3clusterstream" \
-          "$STICK/mib3carplay/kit/mib3wheel" \
-          "$STICK/mib3carplay/kit/hmilive"/*.sh
-chmod 644 "$STICK/mib3carplay/kit"/*.py \
-          "$STICK/mib3carplay/kit/hmilive"/*.py \
-          "$STICK/mib3carplay/kit/hmilive"/*.jar
-
-# Remove any macOS junk
-find "$STICK" \( -name ".DS_Store" -o -name "._*" \) -delete
-
-echo "=== 3. Verifying pins + sh -n + zero SSH ==="
-chk_pin "$STICK/mib3carplay/kit/mib3shim.so"         "$SHIM_PIN"    shim
-chk_pin "$STICK/mib3carplay/kit/mib3clusterstream"   "$SENDER_PIN"  sender
-chk_pin "$STICK/mib3carplay/kit/mib3wheel"           "$WHEEL_PIN"   wheel
-chk_pin "$STICK/mib3carplay/kit/hmilive/$CPS_JAR"    "$CPS_JAR_PIN" menu-agent
-chk_pin "$STICK/mib3carplay/kit/hmilive/$ATTACH_JAR" "$ATTACH_PIN"  menu-attach
-
-for s in $(find "$STICK" -name "*.sh" -o -name "pathbctl"); do
-  sh -n "$s" || { echo "FAIL: sh -n $s" >&2; exit 1; }
-done
-echo "  sh -n on all scripts: PASS"
-
-# Hard guard: zero SSH / authorized_keys / dropbear in customer package
-if find "$STICK" \( -name "go.sh" -o -name "authorized_keys" -o -name "*.pub" -o -name "*host_rsa*" \) | grep -q .; then
-  echo "FAIL: dev SSH artifacts found in customer package!" >&2
-  exit 1
-fi
-echo "  zero SSH/key artifacts: PASS"
-
-echo "=== 4. Verifying carrier signatures & checksums ==="
-PUBKEY="$REPO/R8830L_ROOTFS/lge/app_ro/update/etc/public_swup_key.pem"
-python3 - "$STICK" "$PUBKEY" <<'EOF'
+verify_carrier() {
+  local root="$1"
+  local pubkey="$REPO/R8830L_ROOTFS/lge/app_ro/update/etc/public_swup_key.pem"
+  python3 - "$root" "$pubkey" <<'EOF'
 import sys, os, re, json, hashlib, subprocess, tempfile
 stick, pubkey = sys.argv[1], sys.argv[2]
 if os.path.exists(pubkey):
@@ -172,18 +126,130 @@ for e in cks["PackageChecksumList"]:
     assert got.lower() == e["CheckSum"][0].lower(), f"CKS mismatch {rel}"
 print("  carrier manifest checksums: PASS")
 EOF
+}
 
-echo "=== 5. Generating mib3carplay/MANIFEST.md5 + release ZIP ==="
-(
-  cd "$STICK/mib3carplay"
-  find . -type f ! -name "MANIFEST.md5" | sed 's|^\./||' | sort | while read -r rel; do
-    printf '%s  %s\n' "$(md5of "$rel")" "$rel"
-  done > MANIFEST.md5
-)
+install_payload() {
+  echo "=== 2. Copying customer installer + runtime payload (ZERO SSH) ==="
+  mkdir -p "$TARGET/mib3carplay/kit/hmilive"
+  cp "$HERE/launch.sh"    "$TARGET/mib3carplay/launch.sh"
+  cp "$HERE/start_mod.sh" "$TARGET/mib3carplay/start_mod.sh"
+  cp "$HERE/uninstall.sh" "$TARGET/mib3carplay/uninstall.sh"
 
-(cd "$STICK" && zip -rq "$OUT/mib3-carplay-cluster-usb.zip" Data Meta fix_hw_partnumber.sh mib3carplay)
+  cp "$REPO/bin/mib3shim.so"               "$TARGET/mib3carplay/kit/"
+  cp "$REPO/bin/mib3clusterstream"         "$TARGET/mib3carplay/kit/"
+  cp "$REPO/bin/mib3wheel"                 "$TARGET/mib3carplay/kit/"
+  cp "$REPO/src/control/pathb_daemon.sh"   "$TARGET/mib3carplay/kit/"
+  cp "$REPO/src/control/pathbctl"          "$TARGET/mib3carplay/kit/"
+  cp "$REPO/src/control/pathb_events.py"   "$TARGET/mib3carplay/kit/"
+  cp "$REPO/src/control/deliver_ctl.sh"    "$TARGET/mib3carplay/kit/"
+  cp "$REPO/src/control/wheel_zoom.sh"     "$TARGET/mib3carplay/kit/"
+  cp "$REPO/src/control/push_kit.sh"       "$TARGET/mib3carplay/kit/"
+  cp "$REPO/src/control/pathb/msport.py"   "$TARGET/mib3carplay/kit/"
+  cp "$REPO/src/control/mib3_env.sh"       "$TARGET/mib3carplay/kit/"
+  cp "$REPO/src/control/mib3_host.py"      "$TARGET/mib3carplay/kit/"
+  cp "$REPO/src/inject/run_inject.sh"      "$TARGET/mib3carplay/kit/"
+  cp "$REPO/src/inject/inject.py"          "$TARGET/mib3carplay/kit/"
+  cp "$REPO/src/inject/inject_shim.py"     "$TARGET/mib3carplay/kit/"
+  cp "$REPO/src/inject/target_env.py"      "$TARGET/mib3carplay/kit/"
 
-echo "=== BUILT ==="
-echo "  stick folder : $STICK ($(du -sh "$STICK" | awk '{print $1}'))"
-echo "  release zip  : $OUT/mib3-carplay-cluster-usb.zip ($(du -sh "$OUT/mib3-carplay-cluster-usb.zip" | awk '{print $1}'))"
-echo "  MANIFEST.md5 : $(wc -l < "$STICK/mib3carplay/MANIFEST.md5" | tr -d ' ') files"
+  cp "$REPO/bin/$CPS_JAR"                  "$TARGET/mib3carplay/kit/hmilive/"
+  cp "$REPO/bin/$ATTACH_JAR"               "$TARGET/mib3carplay/kit/hmilive/"
+  cp "$REPO/src/hmi/hmi_menu_up.sh"        "$TARGET/mib3carplay/kit/hmilive/"
+  cp "$REPO/src/hmi/carplay_mode_watch.sh" "$TARGET/mib3carplay/kit/hmilive/"
+  cp "$REPO/src/control/mib3_env.sh"       "$TARGET/mib3carplay/kit/hmilive/"
+  cp "$REPO/src/control/mib3_host.py"      "$TARGET/mib3carplay/kit/hmilive/"
+
+  chmod 755 "$TARGET/mib3carplay"/*.sh \
+            "$TARGET/mib3carplay/kit"/*.sh \
+            "$TARGET/mib3carplay/kit/pathbctl" \
+            "$TARGET/mib3carplay/kit/mib3shim.so" \
+            "$TARGET/mib3carplay/kit/mib3clusterstream" \
+            "$TARGET/mib3carplay/kit/mib3wheel" \
+            "$TARGET/mib3carplay/kit/hmilive"/*.sh
+  chmod 644 "$TARGET/mib3carplay/kit"/*.py \
+            "$TARGET/mib3carplay/kit/hmilive"/*.py \
+            "$TARGET/mib3carplay/kit/hmilive"/*.jar
+}
+
+verify_install() {
+  echo "=== 3. Verifying pins + scripts + zero SSH ==="
+  chk_pin "$TARGET/mib3carplay/kit/mib3shim.so"         "$SHIM_PIN"    shim
+  chk_pin "$TARGET/mib3carplay/kit/mib3clusterstream"   "$SENDER_PIN"  sender
+  chk_pin "$TARGET/mib3carplay/kit/mib3wheel"           "$WHEEL_PIN"   wheel
+  chk_pin "$TARGET/mib3carplay/kit/hmilive/$CPS_JAR"    "$CPS_JAR_PIN" menu-agent
+  chk_pin "$TARGET/mib3carplay/kit/hmilive/$ATTACH_JAR" "$ATTACH_PIN"  menu-attach
+
+  for s in $(find "$TARGET" -name "*.sh" -o -name "pathbctl"); do
+    sh -n "$s" || { echo "FAIL: sh -n $s" >&2; exit 1; }
+  done
+  echo "  sh -n on all scripts: PASS"
+
+  if find "$TARGET" \( -name "go.sh" -o -name "authorized_keys" -o -name "*.pub" -o -name "*host_rsa*" \) | grep -q .; then
+    echo "FAIL: dev SSH artifacts found in customer package!" >&2; exit 1
+  fi
+  echo "  zero SSH/key artifacts: PASS"
+
+  echo "=== 4. Generating mib3carplay/MANIFEST.md5 ==="
+  (
+    cd "$TARGET/mib3carplay"
+    find . -type f ! -name "MANIFEST.md5" | sed 's|^\./||' | sort | while read -r rel; do
+      printf '%s  %s\n' "$(md5of "$rel")" "$rel"
+    done > MANIFEST.md5
+  )
+  echo "  MANIFEST.md5: $(wc -l < "$TARGET/mib3carplay/MANIFEST.md5" | tr -d ' ') files"
+}
+
+clean_target() {
+  rm -rf "$TARGET/Data" "$TARGET/Meta" "$TARGET/mib3carplay" \
+         "$TARGET/fix_hw_partnumber.sh" \
+         "$TARGET/INSTALL_OK.txt" "$TARGET/INSTALL_FAIL.txt" \
+         "$TARGET/UNINSTALL_OK.txt" "$TARGET/PREV_CRASH_INFO.txt" \
+         "$TARGET/UNINSTALL"
+  find "$TARGET" -maxdepth 1 \( -name ".DS_Store" -o -name "._*" \) -exec rm -rf {} + 2>/dev/null || true
+}
+
+verify_stick() {
+  local fix="$TARGET/fix_hw_partnumber.sh"
+  [ -f "$fix" ] || { echo "FAIL: missing $fix" >&2; exit 1; }
+  grep -qx "INSTALLER_MODE=\"$MODE\"" "$fix" \
+    || { echo "FAIL: target fix_hw_partnumber.sh is not baked as $MODE" >&2; exit 1; }
+  [ ! -e "$TARGET/UNINSTALL" ] \
+    || { echo "FAIL: stale UNINSTALL marker present on target" >&2; exit 1; }
+  if [ "$MODE" = "install" ]; then
+    [ -f "$TARGET/mib3carplay/MANIFEST.md5" ] || { echo "FAIL: missing target manifest" >&2; exit 1; }
+    (
+      cd "$TARGET/mib3carplay"
+      while read -r want rel; do
+        case "$want" in ''|\#*) continue ;; esac
+        [ -f "$rel" ] || { echo "MISSING: $rel"; exit 1; }
+        got=$(md5of "$rel")
+        [ "$got" = "$want" ] || { echo "MD5 MISMATCH $rel: got=$got want=$want"; exit 1; }
+      done < MANIFEST.md5
+    ) || { echo "FAIL: target manifest verification failed" >&2; exit 1; }
+    echo "  target manifest: PASS"
+  else
+    [ ! -d "$TARGET/mib3carplay" ] \
+      || { echo "FAIL: uninstall stick unexpectedly contains mib3carplay/" >&2; exit 1; }
+  fi
+  echo "=== 5. Verifying carrier signatures & checksums ==="
+  verify_carrier "$TARGET"
+}
+
+echo "=== Writing ready stick to $TARGET ==="
+clean_target
+copy_carrier
+render_fix_script "$TARGET/fix_hw_partnumber.sh"
+if [ "$MODE" = "install" ]; then
+  install_payload
+  verify_install
+else
+  echo "=== 2. Uninstall build: no payload staged ==="
+  sh -n "$TARGET/fix_hw_partnumber.sh"
+  echo "  sh -n fix_hw_partnumber.sh: PASS"
+fi
+verify_stick
+sync
+
+echo "=== READY ==="
+echo "  stick : $TARGET"
+echo "  mode  : $MODE"

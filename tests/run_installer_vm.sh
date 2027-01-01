@@ -32,16 +32,20 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 OUTER="$(cd "$REPO/.." && pwd)"
-STICK_SRC="$REPO/installer/dist/stick"
 TDIR="/private/var/folders/72/q7yhf5_j5m5g4lny2n76n_x00000gn/T/opencode/vm_customer_installer_test"
 VM="$TDIR/vm"
+STICK_SRC="$TDIR/stick_install"
+UNINSTALL_STICK="$TDIR/stick_uninstall"
 SRC="$OUTER/MIB3_RE/data/RIG_DESKUNIT_AUDITED_20261228"
 P19SRC="$OUTER/R8830L_CARPLAY_EXTRACT/lge_custom.mbn"
 KERNEL="$OUTER/MIB3_RE/qemu_bench/upstream_smack/Image-4.4.115-perf-smack"
 KEYS="$SRC/.inputs/keys"
 PORT_SSH=49257
 
-bash "$REPO/installer/build_usb.sh"
+rm -rf "$STICK_SRC" "$UNINSTALL_STICK"
+mkdir -p "$STICK_SRC" "$UNINSTALL_STICK"
+bash "$REPO/installer/build_usb.sh" "$STICK_SRC"
+bash "$REPO/installer/build_usb.sh" "$UNINSTALL_STICK" --uninstall
 
 SSH_MAIN=(-p "$PORT_SSH" -i "$KEYS/id_rsa" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PubkeyAcceptedAlgorithms=+ssh-rsa -o HostKeyAlgorithms=+ssh-rsa -o ConnectTimeout=4 -o BatchMode=yes)
 
@@ -376,13 +380,14 @@ ck b2_all_5_pins_after_rb   5                 "$(val2 B2_PINS_VERIFIED)"
 
 # T5: USB UNINSTALL -- restores exact stock carplay.sh (same inode & SMACK) AND
 #     leaves dev SSH on dhcpd.conf 100% untouched & locked!
-tar -C "$STICK_SRC" -cf - fix_hw_partnumber.sh | ssh "${SSH_MAIN[@]}" root@127.0.0.1 \
-  'mkdir -p /tmp/USB/PORT2/PART1 && tar -C /tmp/USB/PORT2/PART1 -xf -'
+tar -C "$UNINSTALL_STICK" -cf - . | ssh "${SSH_MAIN[@]}" root@127.0.0.1 \
+  'rm -rf /tmp/USB/PORT2/PART1 && mkdir -p /tmp/USB/PORT2/PART1 && tar -C /tmp/USB/PORT2/PART1 -xf -'
 B2_UN=$(ssh "${SSH_MAIN[@]}" root@127.0.0.1 'sh -s' <<'REMOTE3'
 set -u
 export PATH=/usr/sbin:/sbin:/usr/bin:/bin
 CSH=/lge/app_rw/smartlink/carplay/carplay.sh
-: > /tmp/USB/PORT2/PART1/UNINSTALL
+echo "T5_NO_MARKER=$(test ! -e /tmp/USB/PORT2/PART1/UNINSTALL && echo yes || echo no)"
+echo "T5_NO_PAYLOAD=$(test ! -d /tmp/USB/PORT2/PART1/mib3carplay && echo yes || echo no)"
 env -i /bin/sh -c '/tmp/USB/PORT2/PART1/fix_hw_partnumber.sh'
 echo "T5_UNINSTALL_OK=$(test -f /tmp/USB/PORT2/PART1/UNINSTALL_OK.txt && echo yes || echo no)"
 echo "T5_CSH_MD5=$(md5sum "$CSH" | cut -d' ' -f1)"
@@ -396,6 +401,8 @@ REMOTE3
 echo "$B2_UN"
 val3() { echo "$B2_UN" | sed -n "s/^$1=//p" | tail -n 1; }
 
+ck t5_no_uninstall_marker   yes               "$(val3 T5_NO_MARKER)"
+ck t5_uninstall_no_payload  yes               "$(val3 T5_NO_PAYLOAD)"
 ck t5_uninstall_ok          yes               "$(val3 T5_UNINSTALL_OK)"
 ck t5_stock_csh_restored    "$CARPLAY_MD5_0"  "$(val3 T5_CSH_MD5)"
 ck t5_ino_preserved_uninst  "$CARPLAY_INO_0"  "$(val3 T5_CSH_INO)"

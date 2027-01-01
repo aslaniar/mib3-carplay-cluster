@@ -28,6 +28,9 @@
 
 export PATH=/usr/sbin:/sbin:/usr/bin:/bin
 
+# Set by installer/build_usb.sh for the copy written to the USB stick.
+INSTALLER_MODE="install"
+
 STICK=""
 case "$0" in
   /*) STICK="$(dirname "$0")" ;;
@@ -132,7 +135,7 @@ rm -f "$STICK/INSTALL_OK.txt" "$STICK/INSTALL_FAIL.txt" "$STICK/UNINSTALL_OK.txt
   echo ""
 
   # ============================ UNINSTALL MODE ==============================
-  if [ -e "$STICK/UNINSTALL" ]; then
+  if [ "$INSTALLER_MODE" = "uninstall" ]; then
     echo "MODE: UNINSTALL"
     if [ -f "$CARPLAY_SH" ]; then
       _ino_before="$(inode_of "$CARPLAY_SH")"
