@@ -26,7 +26,7 @@ cd mib3-carplay-cluster
 bash installer/build_usb.sh /path/to/usb
 ```
 
-Plug the USB stick into your center console. Make sure Developer Mode is enabled. This requires an OBD Adaptation.
+Once ready, plug the USB stick into your center console. Make sure Developer Mode is enabled. This requires an OBD Adaptation.
 
 Once Developer Mode is enabled:
 
